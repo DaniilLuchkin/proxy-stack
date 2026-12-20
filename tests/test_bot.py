@@ -275,9 +275,9 @@ class TestRouting(BotCase):
         for t in (all_, vpn, proxy, web):
             self.assertNotRegex(t, r"<[a-z/]|&amp;")
 
-    def test_start_sends_three_messages(self):
+    def test_start_sends_four_messages(self):
         self.bot.handle(msg(ALICE, "/start"))
-        intro, links, cmds = self.tg.to(ALICE)
+        intro, links, cmds, diy = self.tg.to(ALICE)
         self.assertIn("Alice", intro)
         self.assertIn(bot.T("intro"), intro)
         self.assertIn(f"VPN\n{LINKS['vless']}\n{bot.T('guide_vless')}", links)
@@ -285,8 +285,27 @@ class TestRouting(BotCase):
         self.assertIn(bot.T("guide_webproxy"), links)
         self.assertEqual(cmds, bot.T("user_help"))
         self.assertNotIn("/admin", cmds)
-        self.assertEqual([h for c, h in self.tg.markups if c == ALICE], [False, False, True])  # links: plain text
+        self.assertEqual([h for c, h in self.tg.markups if c == ALICE], [False, False, True, False])  # links: plain text
         self.assertNotRegex(links, r"<[a-z/]|&amp;")
+        self.assertTrue(diy.startswith("Собери такой же сервер себе\n\n"))
+        self.assertIn("Oracle Cloud Always Free", diy)
+        self.assertTrue(diy.endswith("\n" + bot.DEFAULT_PROJECT_URL))
+
+    def test_diy_command_and_project_url(self):
+        self.bot.handle(msg(ALICE, "/diy"))
+        self.assertEqual(self.tg.to(ALICE)[-1], bot.T("diy", url=bot.DEFAULT_PROJECT_URL))
+        self.assertEqual(self.tg.markups[-1], (ALICE, False))
+        self.assertIn("/diy", bot.T("user_help"))
+        self.assertIn("diy", bot.USER_MENU)
+        self.bot.cfg.env["PROJECT_URL"] = "https://git.example/fork/proxy-stack"
+        self.bot.handle(msg(ALICE, "/diy"))
+        self.assertTrue(self.tg.to(ALICE)[-1].endswith("\nhttps://git.example/fork/proxy-stack"))
+        for bad in ("javascript:alert(1)", "http://plain.example", "https://a b"):
+            self.bot.cfg.env["PROJECT_URL"] = bad
+            self.bot.handle(msg(ALICE, "/diy"))
+            self.assertTrue(self.tg.to(ALICE)[-1].endswith("\n" + bot.DEFAULT_PROJECT_URL))
+        self.bot.handle(msg(OWNER, "/diy"))
+        self.assertEqual(self.tg.to(OWNER)[-1], bot.T("diy", url=bot.DEFAULT_PROJECT_URL))
 
     def test_help_is_commands(self):
         self.bot.handle(msg(ALICE, "/help"))
@@ -481,7 +500,8 @@ class TestInvites(BotCase):
         code = self.invite("Alice")
         self.tg.call.assert_called_with("getMe")
         self.stranger(ALICE, f"/start {code}", first_name="A", username="alice_tg")
-        welcome, links, ask = self.tg.to(ALICE)
+        welcome, links, ask, diy = self.tg.to(ALICE)
+        self.assertIn(bot.DEFAULT_PROJECT_URL, diy)
         self.assertIn("Alice", welcome)
         self.assertIn(bot.T("intro"), welcome)
         self.assertIn("vless://", links)
@@ -672,7 +692,7 @@ class TestOwnerAsParticipant(BotCase):
 
     def test_owner_start(self):
         self.bot.handle(msg(OWNER, "/start"))
-        intro, links, cmds = self.tg.to(OWNER)
+        intro, links, cmds, diy = self.tg.to(OWNER)
         self.assertIn(bot.T("intro"), intro)
         self.assertIn(bot.T("guide_vless"), links)
         self.assertIn("/links", cmds)

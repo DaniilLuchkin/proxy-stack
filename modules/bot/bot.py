@@ -86,10 +86,12 @@ TEXTS = {
         "ru": "Команды:\n/links — все актуальные ссылки\n/proxy, /web, /vpn — одна ссылка с инструкцией\n"
               "/broken &lt;что не работает&gt; — сообщить о проблеме (или просто опишите её сообщением)\n"
               "/email &lt;адрес&gt; — получать ссылки и на почту (/email - — убрать)\n"
+              "/diy — собрать такой же сервер себе\n"
               "/start — приветствие, ссылки и инструкции заново\n/help — эта справка",
         "en": "Commands:\n/links — all current links\n/proxy, /web, /vpn — one link with instructions\n"
               "/broken &lt;what does not work&gt; — report a problem (or just describe it in a message)\n"
               "/email &lt;address&gt; — get links by e-mail too (/email - to remove)\n"
+              "/diy — build the same server for yourself\n"
               "/start — greeting, links and instructions again\n/help — this help",
     },
     "owner_pointer": {"ru": "Команды владельца — /admin.", "en": "Owner commands: /admin."},
@@ -120,6 +122,14 @@ TEXTS = {
               "computer (Windows, macOS, Linux): Hiddify. Copy the whole vless:// link, in the app tap “+” → "
               "import from clipboard, then turn the connection on.",
     },
+    "diy": {
+        "ru": "Собери такой же сервер себе\n\n"
+              "Такой же прокси и VPN можно просто и бесплатно собрать на своём сервере (Oracle Cloud Always Free) "
+              "и поделиться с близкими. Пошаговая инструкция, в том числе готовый текст для ИИ-агента:\n{url}",
+        "en": "Build the same server for yourself\n\n"
+              "You can set up the same proxy and VPN on your own server, simply and for free (Oracle Cloud Always Free), "
+              "and share it with family and friends. Step-by-step guide, including a ready prompt for an AI agent:\n{url}",
+    },
     "how_to": {"ru": "Как подключить: /proxy, /web, /vpn или /start.", "en": "How to connect: /proxy, /web, /vpn or /start."},
     "owner_help": {
         "ru": "Команды владельца:\n/status — состояние сервера\n/rotate port proxy|vpn, /rotate domain proxy|vpn — ротация\n"
@@ -142,6 +152,7 @@ TEXTS = {
     "cmd_vpn": {"ru": "VPN (VLESS)", "en": "VPN (VLESS)"},
     "cmd_broken": {"ru": "сообщить о проблеме", "en": "report a problem"},
     "cmd_email": {"ru": "ссылки и на почту", "en": "links by e-mail too"},
+    "cmd_diy": {"ru": "собрать такой же сервер себе", "en": "build the same server for yourself"},
     "cmd_help": {"ru": "команды", "en": "commands"},
     "cmd_admin": {"ru": "команды владельца", "en": "owner commands"},
     "cmd_status": {"ru": "состояние сервера", "en": "server status"},
@@ -707,7 +718,8 @@ def parse_classification(content: str) -> tuple[str, str]:
 
 OWNER_COMMANDS = {"/admin", "/status", "/rotate", "/broadcast", "/invite", "/invites", "/uninvite", "/users",
                   "/revoke"}
-USER_MENU = ("links", "proxy", "web", "vpn", "broken", "email", "help")
+USER_MENU = ("links", "proxy", "web", "vpn", "broken", "email", "diy", "help")
+DEFAULT_PROJECT_URL = "https://github.com/DaniilLuchkin/proxy-stack"
 OWNER_MENU = ("admin", "status", "rotate", "broadcast", "invite", "invites", "uninvite", "users", "revoke")
 
 
@@ -741,12 +753,20 @@ class Bot:
             text += "\n\n" + (T("owner_help") if full_owner else T("owner_pointer"))
         return text
 
+    def diy_text(self) -> str:
+        """PROJECT_URL in bot.env (forks point to themselves); only an https:// URL is used."""
+        url = (self.cfg.get("PROJECT_URL") or "").strip()
+        if not url.startswith("https://") or any(c.isspace() for c in url):
+            url = DEFAULT_PROJECT_URL
+        return T("diy", url=url)
+
     def greet(self, uid: int, hello: str, extra: str = "") -> None:
         """/start and joining by invitation: 1) what this is, 2) links with how-tos (plain text),
-        3) the commands this person can use."""
+        3) the commands this person can use, 4) how to build the same server (plain text)."""
         self.tg.send(uid, hello + "\n\n" + T("intro"), html=False)
         self.send_links(uid, current_links(), guide=True)
         self.tg.send(uid, self.commands_text(uid) + (("\n\n" + extra) if extra else ""))
+        self.tg.send(uid, self.diy_text(), html=False)
 
     def owner_user(self) -> User:
         db, uid = self.cfg.db, self.cfg.owner_id
@@ -928,6 +948,8 @@ class Bot:
             return self.tg.send(uid, self.commands_text(uid, full_owner=True))
         if cmd == "/links":
             return self.send_links(uid, current_links(), suffix="\n\n" + T("how_to"))
+        if cmd == "/diy":
+            return self.tg.send(uid, self.diy_text(), html=False)
         if cmd in ("/proxy", "/web", "/vpn"):
             key = {"/proxy": "mtproto", "/web": "webproxy", "/vpn": "vless"}[cmd]
             return self.send_links(uid, current_links(), only=key, guide=True)

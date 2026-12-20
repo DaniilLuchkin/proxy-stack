@@ -207,6 +207,8 @@ LLM_BASE_URL=https://openrouter.ai/api/v1
 LLM_MODEL=deepseek/deepseek-v4.1-flash-1214
 # optional: sent to OpenRouter as HTTP-Referer (app attribution); empty = not sent
 LLM_APP_URL=
+# optional: link in the "build the same server" message (/start, /diy); a fork puts its own; only https://
+PROJECT_URL=https://github.com/DaniilLuchkin/proxy-stack
 # SMTP; empty SMTP_HOST = no e-mail. 465 = SSL, 587 = STARTTLS
 SMTP_HOST=
 SMTP_PORT=465
@@ -236,7 +238,7 @@ sudo proxyctl bot broadcast    # sends the current links to everyone now (tests 
 sudo proxyctl bot remove       # bot.env, allowlist and users.json are kept
 ```
 
-**How links look.** Links are always plain text (no formatting, buttons or link previews): a short title and the link on the next line — “Proxy” `https://t.me/proxy?server=…&port=…&secret=…` (Telegram makes it clickable), “WEB proxy” `tg://webproxy?…`, “VPN” `vless://…`. `/start` (and joining by invitation) sends three messages: what the bot is; the links, each with a short how-to (proxy: tap → Connect; WEB proxy: tap or send to Saved Messages and tap, works in Telegram Desktop, not yet in every mobile version; VPN: app — iPhone/iPad Streisand, V2Box or Hiddify, Android v2rayNG or Hiddify, computer Hiddify — and “+” → import from clipboard); the commands this person can use (the owner also gets a pointer to `/admin`). `/proxy`, `/web`, `/vpn` send one link with its how-to; `/links` and the broadcast after a rotation send the links only, plus one line pointing to the how-tos. E-mails carry the same links.
+**How links look.** Links are always plain text (no formatting, buttons or link previews): a short title and the link on the next line — “Proxy” `https://t.me/proxy?server=…&port=…&secret=…` (Telegram makes it clickable), “WEB proxy” `tg://webproxy?…`, “VPN” `vless://…`. `/start` (and joining by invitation) sends four messages: what the bot is; the links, each with a short how-to (proxy: tap → Connect; WEB proxy: tap or send to Saved Messages and tap, works in Telegram Desktop, not yet in every mobile version; VPN: app — iPhone/iPad Streisand, V2Box or Hiddify, Android v2rayNG or Hiddify, computer Hiddify — and “+” → import from clipboard); the commands this person can use (the owner also gets a pointer to `/admin`); “Build the same server for yourself” — that the same proxy and VPN can be set up simply and for free on one's own server (Oracle Cloud Always Free) and shared with family and friends, with a link to this guide (`PROJECT_URL`). The bot cannot tell when a person has actually connected, so this message always comes fourth; `/diy` sends it again. `/proxy`, `/web`, `/vpn` send one link with its how-to; `/links` and the broadcast after a rotation send the links only, plus one line pointing to the how-tos. E-mails carry the same links.
 
 **Inviting people.** In a chat with the bot, the owner sends `/invite Anna`. The bot answers with a link `https://t.me/<bot>?start=<code>` (the bot's name comes from Telegram, `getMe`). Forward it to that person only. When they open it and press Start, the bot checks the code, adds their Telegram id, sends the links at once and offers e-mail delivery (send an address, `/skip`, or later `/email address`; `/email -` removes it).
 
