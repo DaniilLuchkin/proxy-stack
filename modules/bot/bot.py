@@ -130,6 +130,15 @@ TEXTS = {
               "You can set up the same proxy and VPN on your own server, simply and for free (Oracle Cloud Always Free), "
               "and share it with family and friends. Step-by-step guide, including a ready prompt for an AI agent:\n{url}",
     },
+    "btn_proxy": {"ru": "Прокси не работает", "en": "Proxy does not work"},
+    "btn_web": {"ru": "WEB-прокси не работает", "en": "WEB proxy does not work"},
+    "btn_vpn": {"ru": "VPN не работает", "en": "VPN does not work"},
+    "btn_all": {"ru": "Ничего не работает", "en": "Nothing works"},
+    "press_ok": {"ru": "Жалоба принята: {what}. Опишите коротко одним сообщением, что происходит "
+                       "(например: «не подключается с мобильного интернета»).",
+                 "en": "Complaint received: {what}. Describe briefly in one message what happens "
+                       "(e.g. “does not connect on mobile data”)."},
+    "press_dup": {"ru": "Жалоба уже принята", "en": "Complaint already received"},
     "how_to": {"ru": "Как подключить: /proxy, /web, /vpn или /start.", "en": "How to connect: /proxy, /web, /vpn or /start."},
     "owner_help": {
         "ru": "Команды владельца:\n/status — состояние сервера\n/rotate port proxy|vpn, /rotate domain proxy|vpn — ротация\n"
@@ -515,12 +524,16 @@ class Telegram:
         getUpdates' "timeout" (long polling) never collides with the HTTP timeout."""
         return http_json(f"{self.base}/{method}", params or {}, timeout=http_timeout)
 
-    def send(self, chat_id: int, text: str, html: bool = True) -> None:
-        """html=False: plain text, nothing is parsed (links stay exactly as they are)."""
-        for chunk in split_text(text):
+    def send(self, chat_id: int, text: str, html: bool = True, markup: dict | None = None) -> None:
+        """html=False: plain text, nothing is parsed (links stay exactly as they are).
+        markup: reply_markup (inline buttons), attached to the last part."""
+        chunks = split_text(text)
+        for i, chunk in enumerate(chunks):
             params: dict = {"chat_id": chat_id, "text": chunk, "link_preview_options": {"is_disabled": True}}
             if html:
                 params["parse_mode"] = "HTML"
+            if markup and i == len(chunks) - 1:
+                params["reply_markup"] = markup
             try:
                 self.call("sendMessage", params)
             except (urllib.error.URLError, OSError, ValueError) as e:
@@ -720,6 +733,10 @@ OWNER_COMMANDS = {"/admin", "/status", "/rotate", "/broadcast", "/invite", "/inv
                   "/revoke"}
 USER_MENU = ("links", "proxy", "web", "vpn", "broken", "email", "diy", "help")
 DEFAULT_PROJECT_URL = "https://github.com/DaniilLuchkin/proxy-stack"
+# Complaint buttons under the links: callback_data -> text key; the classifier gets the label as context.
+BUTTONS = {"broken:proxy": "btn_proxy", "broken:web": "btn_web", "broken:vpn": "btn_vpn", "broken:all": "btn_all"}
+PRESS_COOLDOWN = 600  # s: a second press by the same person within this time is "already received"
+PENDING_TTL = 1800  # s: how long a press waits for the description
 OWNER_MENU = ("admin", "status", "rotate", "broadcast", "invite", "invites", "uninvite", "users", "revoke")
 
 
@@ -733,6 +750,9 @@ class Bot:
         self.attempts: dict[int, list[float]] = {}  # invitation attempts by unknown people
         self.attempts_all: list[float] = []
         self.username: str | None = None
+        self.pressed: dict[int, tuple[str, float]] = {}  # uid -> (button, time) awaiting a description
+        self.last_press: dict[int, float] = {}
+        self.rotations: list[float] = []  # rotations started by complaints, all people together
         self.stop = threading.Event()
 
     # --- helpers
@@ -741,11 +761,18 @@ class Bot:
             self.tg.send(self.cfg.owner_id, text)
 
     def send_links(self, uid: int, links: dict, only: str | None = None, prefix: str = "",
-                   guide: bool = False, suffix: str = "") -> None:
-        """Plain text: no parse_mode, no buttons, no previews. prefix/suffix are plain text too."""
+                   guide: bool = False, suffix: str = "", buttons: bool = False) -> None:
+        """Plain text: no parse_mode, no previews; the links themselves are never buttons.
+        buttons=True adds the complaint buttons under the message."""
         if not links:
             suffix = ""
-        self.tg.send(uid, prefix + format_links(links, only, guide) + suffix, html=False)
+            buttons = False
+        self.tg.send(uid, prefix + format_links(links, only, guide) + suffix, html=False,
+                     markup=self.complaint_keyboard() if buttons else None)
+
+    @staticmethod
+    def complaint_keyboard() -> dict:
+        return {"inline_keyboard": [[{"text": T(key), "callback_data": data}] for data, key in BUTTONS.items()]}
 
     def commands_text(self, uid: int, full_owner: bool = False) -> str:
         text = T("user_help")
@@ -764,7 +791,7 @@ class Bot:
         """/start and joining by invitation: 1) what this is, 2) links with how-tos (plain text),
         3) the commands this person can use, 4) how to build the same server (plain text)."""
         self.tg.send(uid, hello + "\n\n" + T("intro"), html=False)
-        self.send_links(uid, current_links(), guide=True)
+        self.send_links(uid, current_links(), guide=True, buttons=True)
         self.tg.send(uid, self.commands_text(uid) + (("\n\n" + extra) if extra else ""))
         self.tg.send(uid, self.diy_text(), html=False)
 
@@ -875,7 +902,8 @@ class Bot:
             cmd = text.split()[0].split("@", 1)[0].lower()
             if cmd in OWNER_COMMANDS or cmd in ("/start", "/help"):
                 return self.handle_owner(uid, text)
-            if not cmd.startswith("/") and not (self.cfg.db and self.cfg.db.awaiting_email(uid)):
+            if not cmd.startswith("/") and not (self.cfg.db and self.cfg.db.awaiting_email(uid)) \
+                    and not self.pending(uid):
                 return self.tg.send(uid, T("owner_text"))  # free text is not a complaint for the owner
             return self.handle_user(self.owner_user(), uid, text)
         user = self.user_by_id(uid)
@@ -947,21 +975,77 @@ class Bot:
         if cmd == "/help":
             return self.tg.send(uid, self.commands_text(uid, full_owner=True))
         if cmd == "/links":
-            return self.send_links(uid, current_links(), suffix="\n\n" + T("how_to"))
+            return self.send_links(uid, current_links(), suffix="\n\n" + T("how_to"), buttons=True)
         if cmd == "/diy":
             return self.tg.send(uid, self.diy_text(), html=False)
         if cmd in ("/proxy", "/web", "/vpn"):
             key = {"/proxy": "mtproto", "/web": "webproxy", "/vpn": "vless"}[cmd]
-            return self.send_links(uid, current_links(), only=key, guide=True)
+            return self.send_links(uid, current_links(), only=key, guide=True, buttons=True)
         complaint = rest if cmd == "/broken" else text
         if cmd.startswith("/") and cmd != "/broken":
             return self.tg.send(uid, T("user_help"))
         if not complaint:
             return self.tg.send(uid, T("describe"))
+        button = self.pending(uid)
+        if button and not cmd.startswith("/"):
+            self.pressed.pop(uid, None)  # the press already counted against the limit
+            return self.handle_complaint(user, uid, f"{T(BUTTONS[button])}. {complaint}", counted=True)
         self.handle_complaint(user, uid, complaint)
 
-    def handle_complaint(self, user: User, uid: int, complaint: str) -> None:
+    def pending(self, uid: int) -> str | None:
+        p = self.pressed.get(uid)
+        if p and time.time() - p[1] < PENDING_TTL:
+            return p[0]
+        self.pressed.pop(uid, None)
+        return None
+
+    def answer_callback(self, cq_id: str, text: str = "") -> None:
+        params: dict = {"callback_query_id": cq_id}
+        if text:
+            params["text"] = text
+        try:
+            self.tg.call("answerCallbackQuery", params)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            log(f"answerCallbackQuery failed: {e}")
+
+    def handle_callback(self, cq: dict) -> None:
+        """A complaint button: works like /broken for that service, then asks for a short description."""
+        cq_id = str(cq.get("id", ""))
+        uid = cq.get("from", {}).get("id")
+        chat = (cq.get("message") or {}).get("chat", {})
+        data = cq.get("data") or ""
+        user = None
+        if isinstance(uid, int) and chat.get("type") == "private":
+            user = self.owner_user() if uid == self.cfg.owner_id else self.user_by_id(uid)
+        if user is None or data not in BUTTONS:
+            journal("ignored", telegram_id=uid, reason="callback")
+            return self.answer_callback(cq_id)
+        now = time.time()
+        if now - self.last_press.get(uid, 0) < PRESS_COOLDOWN:
+            return self.answer_callback(cq_id, T("press_dup"))
         if not self.complaint_allowed(uid):
+            self.answer_callback(cq_id)
+            return self.tg.send(uid, T("too_many"))
+        self.last_press[uid] = now
+        self.pressed[uid] = (data, now)
+        what = T(BUTTONS[data])
+        journal("button", user=user.name, telegram_id=uid, button=data)
+        self.answer_callback(cq_id)
+        if uid != self.cfg.owner_id:
+            self.owner(f"<b>{html_escape(user.name)}</b> pressed: {html_escape(what)} (waiting for a description)")
+        self.tg.send(uid, T("press_ok", what=what), html=False)
+
+    def rotation_allowed(self) -> bool:
+        """Rotations from complaints, all people together: COMPLAINTS_PER_HOUR per hour."""
+        now = time.time()
+        self.rotations = [t for t in self.rotations if now - t < 3600]
+        if len(self.rotations) >= int(self.cfg.get("COMPLAINTS_PER_HOUR", "5") or 5):
+            return False
+        self.rotations.append(now)
+        return True
+
+    def handle_complaint(self, user: User, uid: int, complaint: str, counted: bool = False) -> None:
+        if not counted and not self.complaint_allowed(uid):
             return self.tg.send(uid, T("too_many"))
         action, reason = classify(self.cfg, complaint, context="projects: proxy (MTProto + WEB proxy), vpn (VLESS)")
         journal("complaint", user=user.name, telegram_id=uid, action=action, reason=reason, text=complaint[:500])
@@ -972,7 +1056,10 @@ class Bot:
             if not by_owner:
                 self.tg.send(uid, text)
 
-        if action in ROTATIONS:
+        if action in ROTATIONS and not self.rotation_allowed():
+            self.owner(head + "\nNot run: too many rotations from complaints this hour.")
+            reply(T("forwarded"))
+        elif action in ROTATIONS:
             self.owner(head + "\nRunning it now.")
             reply(T("rotating"))
             self.start_rotation(action, user.name, uid)
@@ -1078,17 +1165,19 @@ class Bot:
         log(f"bot started: {len(self.cfg.all_users())} user(s)")
         while not self.stop.is_set():
             try:
-                params: dict = {"timeout": 50, "allowed_updates": ["message"]}  # Telegram long poll, s
+                params: dict = {"timeout": 50, "allowed_updates": ["message", "callback_query"]}  # long poll, s
                 if offset is not None:
                     params["offset"] = offset
                 res = self.tg.call("getUpdates", params, http_timeout=60)
                 for upd in res.get("result", []):
                     offset = upd["update_id"] + 1
-                    if "message" in upd:
-                        try:
+                    try:
+                        if "message" in upd:
                             self.handle(upd["message"])
-                        except Exception as e:  # noqa: BLE001 — keep polling
-                            log(f"handler error: {e}")
+                        elif "callback_query" in upd:
+                            self.handle_callback(upd["callback_query"])
+                    except Exception as e:  # noqa: BLE001 — keep polling
+                        log(f"handler error: {e}")
             except (urllib.error.URLError, OSError, ValueError) as e:
                 log(f"polling error: {e}")
                 self.stop.wait(5)

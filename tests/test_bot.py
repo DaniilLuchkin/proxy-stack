@@ -26,11 +26,13 @@ class FakeTelegram:
     def __init__(self):
         self.sent = []
         self.markups = []
+        self.keyboards = []
         self.calls = []
 
-    def send(self, chat_id, text, html=True):
+    def send(self, chat_id, text, html=True, markup=None):
         self.sent.append((chat_id, text))
         self.markups.append((chat_id, html))  # html=False: plain text (links)
+        self.keyboards.append((chat_id, markup))
 
     def call(self, method, params=None, http_timeout=30):
         self.calls.append((method, params or {}))
@@ -363,6 +365,109 @@ class TestRouting(BotCase):
         self.assertEqual(h.call_count, 2)
         self.assertEqual(self.tg.to(BOB)[-1], bot.T("too_many"))
 
+    def press(self, uid, data, chat_type="private", cq_id="cq1"):
+        self.bot.handle_callback({"id": cq_id, "from": {"id": uid}, "data": data,
+                                  "message": {"chat": {"id": uid, "type": chat_type}}})
+
+    def answers(self):
+        return [p for m, p in self.tg.calls if m == "answerCallbackQuery"]
+
+    def test_buttons_under_links_only(self):
+        self.bot.handle(msg(ALICE, "/start"))
+        kb = [k for c, k in self.tg.keyboards if c == ALICE]
+        self.assertEqual([k is not None for k in kb], [False, True, False, False])  # only under the links
+        rows = kb[1]["inline_keyboard"]
+        self.assertEqual([r[0]["text"] for r in rows],
+                         ["Прокси не работает", "WEB-прокси не работает", "VPN не работает", "Ничего не работает"])
+        self.assertEqual([r[0]["callback_data"] for r in rows], list(bot.BUTTONS))
+        self.assertTrue(all("url" not in r[0] for r in rows))  # links stay plain text, buttons are complaints
+        for cmd in ("/links", "/proxy", "/web", "/vpn"):
+            self.bot.handle(msg(ALICE, cmd))
+            self.assertIsNotNone(self.tg.keyboards[-1][1], cmd)
+            self.assertEqual(self.tg.markups[-1], (ALICE, False))
+        self.bot.handle(msg(ALICE, "/help"))
+        self.assertIsNone(self.tg.keyboards[-1][1])
+
+    def test_no_buttons_without_links(self):
+        with mock.patch.object(bot, "current_links", return_value={}):
+            self.bot.handle(msg(ALICE, "/links"))
+        self.assertIsNone(self.tg.keyboards[-1][1])
+
+    def test_button_then_description(self):
+        self.press(ALICE, "broken:vpn")
+        self.assertEqual(self.answers(), [{"callback_query_id": "cq1"}])
+        self.assertEqual(self.tg.to(ALICE)[-1], bot.T("press_ok", what="VPN не работает"))
+        self.assertIn("VPN не работает", self.tg.to(OWNER)[-1])
+        with self.classify_as("rotate_port_vpn") as h:
+            self.bot.handle(msg(ALICE, "не подключается с мобильного"))
+        self.wait_threads()
+        self.assertIn("VPN не работает. не подключается с мобильного",
+                      json.dumps(h.call_args.args[1], ensure_ascii=False))  # the label goes to the classifier
+        self.run_action.assert_called_once_with("rotate_port_vpn")
+        self.assertIsNone(self.bot.pending(ALICE))
+        self.assertIn("button", [r["event"] for r in self.journal()])
+
+    def test_repeated_press_is_already_received(self):
+        self.press(ALICE, "broken:proxy")
+        n = len(self.tg.to(ALICE))
+        self.press(ALICE, "broken:proxy", cq_id="cq2")
+        self.press(ALICE, "broken:all", cq_id="cq3")
+        self.assertEqual(self.answers()[1:], [{"callback_query_id": "cq2", "text": "Жалоба уже принята"},
+                                             {"callback_query_id": "cq3", "text": "Жалоба уже принята"}])
+        self.assertEqual(len(self.tg.to(ALICE)), n)  # no new messages
+        self.assertEqual(self.bot.pending(ALICE), "broken:proxy")
+        self.bot.last_press[ALICE] -= bot.PRESS_COOLDOWN + 1  # after the cooldown a press counts again
+        self.press(ALICE, "broken:all", cq_id="cq4")
+        self.assertEqual(self.bot.pending(ALICE), "broken:all")
+
+    def test_press_counts_against_complaint_limit(self):
+        self.bot.cfg.env["COMPLAINTS_PER_HOUR"] = "2"
+        with self.classify_as("escalate") as h:
+            self.press(BOB, "broken:web")
+            self.bot.handle(msg(BOB, "не открывается"))  # description: not counted twice
+            self.bot.handle(msg(BOB, "и ещё"))  # second complaint
+            self.bot.last_press[BOB] = 0
+            self.press(BOB, "broken:vpn", cq_id="cq2")  # third: over the limit
+        self.assertEqual(h.call_count, 2)
+        self.assertEqual(self.tg.to(BOB)[-1], bot.T("too_many"))
+        self.assertIsNone(self.bot.pending(BOB))
+
+    def test_rotations_limited_for_everyone(self):
+        self.bot.cfg.env["COMPLAINTS_PER_HOUR"] = "1"
+        with self.classify_as("rotate_domain_proxy"):
+            self.bot.handle(msg(ALICE, "прокси не работает"))
+            self.wait_threads()
+            self.bot.handle(msg(BOB, "прокси не работает"))
+        self.wait_threads()
+        self.run_action.assert_called_once_with("rotate_domain_proxy")
+        self.assertIn("too many rotations", self.tg.to(OWNER)[-1])
+        self.assertEqual(self.tg.to(BOB)[-1], bot.T("forwarded"))
+
+    def test_press_from_stranger_or_group_or_bad_data(self):
+        self.press(STRANGER, "broken:vpn")
+        self.press(ALICE, "broken:vpn", chat_type="group", cq_id="cq2")
+        self.press(ALICE, "rotate_domain_vpn", cq_id="cq3")
+        self.assertEqual(self.answers(), [{"callback_query_id": c} for c in ("cq1", "cq2", "cq3")])
+        self.assertEqual(self.tg.sent, [])
+        self.assertIsNone(self.bot.pending(ALICE))
+
+    def test_owner_button_and_description(self):
+        self.press(OWNER, "broken:all")
+        self.assertEqual(self.tg.to(OWNER)[-1], bot.T("press_ok", what="Ничего не работает"))
+        with self.classify_as("escalate") as h:
+            self.bot.handle(msg(OWNER, "всё лежит"))
+        self.assertEqual(h.call_count, 1)
+        self.bot.handle(msg(OWNER, "просто текст"))
+        self.assertEqual(self.tg.to(OWNER)[-1], bot.T("owner_text"))
+
+    def test_send_attaches_markup_to_last_part(self):
+        tg = bot.Telegram("x")
+        with mock.patch.object(tg, "call") as c:
+            tg.send(1, "a\n" * 3000, html=False, markup={"inline_keyboard": []})
+        parts = [call.args[1] for call in c.call_args_list]
+        self.assertGreater(len(parts), 1)
+        self.assertEqual(["reply_markup" in p for p in parts], [False] * (len(parts) - 1) + [True])
+
     def test_user_cannot_run_owner_commands(self):
         with self.classify_as("escalate"):
             self.bot.handle(msg(ALICE, "/rotate port proxy"))
@@ -644,7 +749,7 @@ class TestPollingLoop(unittest.TestCase):
         polls = [c for c in calls if c[0] == "getUpdates"]
         self.assertEqual(len(polls), 4)
         # Telegram's long-poll timeout and the HTTP timeout are separate
-        self.assertEqual(polls[0][1], {"timeout": 50, "allowed_updates": ["message"]})
+        self.assertEqual(polls[0][1], {"timeout": 50, "allowed_updates": ["message", "callback_query"]})
         self.assertEqual(polls[0][2], 60)
         self.assertEqual(polls[1][1]["offset"], 12)
         self.assertEqual(polls[2][1]["offset"], 12)  # retried after the network error
