@@ -873,6 +873,145 @@ class TestInvites(BotCase):
         self.assertFalse(any(str(BOB) in t for t in self.tg.to(ALICE)))
 
 
+def mail(sender, body, subject="VPN", auth="mx.example; spf=pass smtp.mailfrom=x; dkim=pass; dmarc=pass", **headers):
+    from email.message import EmailMessage
+    m = EmailMessage()
+    m["From"] = sender
+    m["To"] = "bot@example.org"
+    m["Subject"] = subject
+    if auth:
+        m["Authentication-Results"] = auth
+    for k, v in headers.items():
+        m[k.replace("_", "-")] = v
+    m.set_content(body)
+    return bytes(m)
+
+
+class TestMailComplaints(BotCase):
+    """alice@example.org is Alice (allowlist, Telegram 1001); carol@example.org is e-mail only."""
+
+    def setUp(self):
+        super().setUp()
+        self.bot.cfg.env.update({"SMTP_USER": "bot@example.org", "IMAP_ENABLED": "yes"})
+        self.mail = self.mocks[4]
+
+    def test_complaint_from_participant(self):
+        with self.classify_as("rotate_port_vpn") as h:
+            done = self.bot.handle_mail(mail("Alice <Alice@Example.org>", "не подключается\n\n> old quote\n-- \nsig"))
+        self.wait_threads()
+        self.assertTrue(done)
+        self.assertIn("VPN. не подключается", json.dumps(h.call_args.args[1], ensure_ascii=False))
+        self.assertNotIn("old quote", json.dumps(h.call_args.args[1], ensure_ascii=False))
+        self.run_action.assert_called_once_with("rotate_port_vpn")
+        to = [c.args[1] for c in self.mail.call_args_list]
+        self.assertEqual(set(to), {"alice@example.org"})
+        bodies = [c.args[3] for c in self.mail.call_args_list]
+        self.assertTrue(any(bot.T("rotating") in b for b in bodies))
+        self.assertTrue(any(bot.T("done") in b for b in bodies))
+        self.assertEqual(self.mail.call_args.args[2], "Re: VPN")
+        self.assertIn("by e-mail", self.tg.to(OWNER)[0])
+        self.assertEqual(self.tg.to(ALICE), [])  # answered by e-mail, not in Telegram
+
+    def test_email_only_participant_and_none_gets_links(self):
+        with self.classify_as("none"):
+            self.assertTrue(self.bot.handle_mail(mail("carol@example.org", "уже работает")))
+        self.assertEqual(self.mail.call_args.args[1], "carol@example.org")
+        self.assertIn("vless://", self.mail.call_args.args[3])
+
+    def test_strangers_ignored_and_left_unread(self):
+        with mock.patch.object(bot, "http_json") as h:
+            self.assertFalse(self.bot.handle_mail(mail("evil@example.net", "rotate everything")))
+            self.assertFalse(self.bot.handle_mail(mail("bot@example.org", "loop")))
+        h.assert_not_called()
+        self.mail.assert_not_called()
+        self.assertEqual(self.tg.sent, [])
+
+    def test_forged_sender_is_not_a_complaint(self):
+        with mock.patch.object(bot, "http_json") as h:
+            self.assertTrue(self.bot.handle_mail(mail("alice@example.org", "rotate", auth="mx; spf=fail; dmarc=fail")))
+            self.assertTrue(self.bot.handle_mail(mail("alice@example.org", "rotate", auth=None)))
+        h.assert_not_called()
+        self.mail.assert_not_called()
+        self.assertEqual(len(self.tg.to(OWNER)), 1)  # told once
+        self.bot.cfg.env["IMAP_REQUIRE_AUTH"] = "no"
+        with self.classify_as("escalate") as h:
+            self.bot.handle_mail(mail("alice@example.org", "rotate", auth=None))
+        self.assertEqual(h.call_count, 1)
+
+    def test_auto_replies_never_answered(self):
+        with mock.patch.object(bot, "http_json") as h:
+            self.assertTrue(self.bot.handle_mail(mail("alice@example.org", "I am away", Auto_Submitted="auto-replied")))
+            self.assertTrue(self.bot.handle_mail(mail("alice@example.org", "list", Precedence="bulk")))
+        h.assert_not_called()
+        self.mail.assert_not_called()
+
+    def test_limit_shared_with_telegram(self):
+        self.bot.cfg.env["COMPLAINTS_PER_HOUR"] = "2"
+        with self.classify_as("escalate") as h:
+            self.bot.handle(msg(ALICE, "broken"))
+            self.bot.handle_mail(mail("alice@example.org", "broken 2"))
+            self.bot.handle_mail(mail("alice@example.org", "broken 3"))
+        self.assertEqual(h.call_count, 2)
+        self.assertEqual(self.mail.call_args.args[3], bot.T("too_many") + "\n")
+
+    def test_empty_mail_asks_for_text(self):
+        with mock.patch.object(bot, "http_json") as h:
+            self.bot.handle_mail(mail("alice@example.org", "> only a quote", subject=""))
+        h.assert_not_called()
+        self.assertEqual(self.mail.call_args.args[3], bot.T("describe") + "\n")
+
+    def test_quote_headers_cut(self):
+        from email import message_from_bytes, policy
+        m = message_from_bytes(mail("a@b.c", "Прокси не работает\nпт, 20 дек. 2026 г. в 10:00, Bot <bot@example.org>:\nстарое"),
+                               policy=policy.default)
+        self.assertEqual(bot.mail_text(m), "Прокси не работает")
+
+    def test_imap_poll_marks_only_handled(self):
+        store = {b"1": mail("alice@example.org", "a"), b"2": mail("x@y.z", "b")}
+        ops = []
+
+        class FakeIMAP:
+            def __init__(self, host, port, ssl_context=None, timeout=None):
+                ops.append(("connect", host, port))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def login(self, u, p):
+                ops.append(("login", u))
+
+            def select(self, f):
+                ops.append(("select", f))
+
+            def uid(self, cmd, *args):
+                ops.append((cmd, args))
+                if cmd == "SEARCH":
+                    return "OK", [b"1 2"]
+                if cmd == "FETCH":
+                    return "OK", [(b"1 (BODY[] {10}", store[args[0]]), b")"]
+                return "OK", [None]
+
+        self.bot.cfg.env["SMTP_PASSWORD"] = "app-password"
+        skip = set()
+        handled = []
+        with mock.patch.object(bot.imaplib, "IMAP4_SSL", FakeIMAP):
+            n = bot.imap_poll(self.bot.cfg, lambda raw: handled.append(raw) or raw == store[b"1"], skip)
+            bot.imap_poll(self.bot.cfg, lambda raw: handled.append(raw) or False, skip)
+        self.assertEqual(n, 1)
+        self.assertEqual(ops[0], ("connect", "imap.gmail.com", 993))
+        self.assertIn(("login", "bot@example.org"), ops)
+        self.assertIn(("FETCH", (b"1", "(BODY.PEEK[])")), ops)
+        self.assertEqual([o for o in ops if o[0] == "STORE"], [("STORE", (b"1", "+FLAGS", "(\\Seen)"))])
+        self.assertIn(b"2", skip)
+        self.assertEqual(len(handled), 3)  # the stranger's message is not fetched again
+
+    def test_imap_off_by_default(self):
+        self.assertFalse(bot.imap_enabled(make_cfg()))
+
+
 class TestPollingLoop(unittest.TestCase):
     """Bot.run() with the real Telegram class; only the HTTP layer (http_json) is faked."""
 

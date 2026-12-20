@@ -229,6 +229,14 @@ INVITE_ATTEMPTS_PER_HOUR=5
 ACCESS_REQUESTS_PER_HOUR=5
 # personal VPN keys: one VLESS UUID per participant (no = everyone shares one link)
 VPN_PERSONAL_KEYS=yes
+# complaints by e-mail: the bot reads its own mailbox (IMAP); user/password default to SMTP_USER/SMTP_PASSWORD
+IMAP_ENABLED=no
+IMAP_HOST=imap.gmail.com
+IMAP_PORT=993
+IMAP_FOLDER=INBOX
+IMAP_INTERVAL=120
+# only mail that passed DMARC (or SPF and DKIM) at the receiving server counts
+IMAP_REQUIRE_AUTH=yes
 ```
 
 `/etc/proxy-stack/allowlist` — **optional** (`bot install` creates it empty): one person per line: Telegram user id (or `-`), e-mail (or `-`), name. Useful for people who will not use the bot (e-mail only, `-` as id).
@@ -252,6 +260,8 @@ sudo proxyctl bot remove       # bot.env, allowlist and users.json are kept
 - A used, cancelled, expired or unknown code gets a polite refusal, and the owner is told who tried. Unknown people have `INVITE_ATTEMPTS_PER_HOUR` attempts per hour (six times that in total); everything else they send is ignored.
 - `/invites` — open invitations with a short id; `/uninvite <id or code>` — cancel one.
 - `/users` — name, id, e-mail, date (invited) or `allowlist`; `/revoke <id or name>` — the bot stops answering that person and stops sending them links. Links they already have work until the next rotation (`/rotate domain …` if needed). People from the allowlist file are removed by editing the file and `sudo systemctl restart proxy-stack-bot`.
+
+**Complaints by e-mail.** With `IMAP_ENABLED=yes` the bot reads unread mail in its own mailbox every `IMAP_INTERVAL` seconds (IMAP over TLS; the same Gmail address and app password as for sending; in Gmail, IMAP is on by default for new accounts — check Settings → Forwarding and POP/IMAP). A message counts only if its `From` is the e-mail of a participant (`/email`, allowlist) and the receiving server confirmed it (DMARC, or SPF and DKIM — `IMAP_REQUIRE_AUTH`); subject + new text (quotes and signature cut, up to 2000 characters) go to the same sorting as Telegram complaints, with the same limit per person (`COMPLAINTS_PER_HOUR`, shared with Telegram). The answer goes back by e-mail. Handled messages are marked read; mail from anyone else is left untouched and unanswered; auto-replies are marked read and never answered.
 
 **Personal VPN keys.** Every participant (and the owner) gets an own Xray client UUID, so their VPN link is personal: `/links`, `/vpn`, `/start`, broadcasts and e-mails carry it. The bot keeps the keys in `users.json` (`"vpn"`); root reads them when it renders the Xray config (`proxyctl bot-action vpn_keys`, the one extra unit the bot may start). A key is handed out only after Xray has accepted it. `/revoke` removes only that person's key and reloads Xray — nobody else's link changes (a reload drops open VPN connections for a second). Moving over:
 

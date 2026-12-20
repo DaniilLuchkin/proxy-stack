@@ -29,6 +29,10 @@ import json
 import os
 import re
 import secrets
+import email
+import email.policy
+import email.utils
+import imaplib
 import smtplib
 import ssl
 import subprocess
@@ -851,6 +855,9 @@ class Bot:
         self.last_press: dict[int, float] = {}
         self.rotations: list[float] = []  # rotations started by complaints, all people together
         self.access_wait: dict[int, float] = {}  # strangers who pressed "Request access" -> time
+        self.lock = threading.Lock()  # Telegram updates and e-mail complaints, one at a time
+        self.mail_skip: set = set()
+        self.mail_auth_told: set[str] = set()
         self.intro_sent: dict[int, float] = {}
         self.stop = threading.Event()
 
@@ -1009,11 +1016,17 @@ class Bot:
         self.complaints[uid] = window + [now]
         return True
 
-    def start_rotation(self, action: str, requested_by: str, reply_to: int) -> None:
-        """Runs proxyctl in a thread (DNS wait and checks can take minutes)."""
+    def start_rotation(self, action: str, requested_by: str, reply_to: int | None, say=None) -> None:
+        """Runs proxyctl in a thread (DNS wait and checks can take minutes). say: how to answer
+        the person (default: Telegram to reply_to; a complaint by e-mail is answered by e-mail)."""
+        if say is None:
+            def say(text: str) -> None:
+                if reply_to is not None:
+                    self.tg.send(reply_to, text)
+
         def work() -> None:
             if not self.busy.acquire(blocking=False):
-                self.tg.send(reply_to, T("busy"))
+                say(T("busy"))
                 return
             try:
                 rc, out = run_action(action)
@@ -1021,10 +1034,7 @@ class Bot:
                 self.busy.release()
             journal("rotation", action=action, by=requested_by, rc=rc)
             tail = html_escape(out[-1500:])
-            if rc == 0:
-                self.tg.send(reply_to, T("done"))
-            else:
-                self.tg.send(reply_to, T("failed"))
+            say(T("done") if rc == 0 else T("failed"))
             if reply_to != self.cfg.owner_id:
                 self.owner(f"Rotation <b>{action}</b> (by {html_escape(requested_by)}): exit {rc}\n<pre>{tail}</pre>")
             else:
@@ -1257,17 +1267,26 @@ class Bot:
         self.rotations.append(now)
         return True
 
-    def handle_complaint(self, user: User, uid: int, complaint: str, counted: bool = False) -> None:
-        if not counted and not self.complaint_allowed(uid):
-            return self.tg.send(uid, T("too_many"))
-        action, reason = classify(self.cfg, complaint, context="projects: proxy (MTProto + WEB proxy), vpn (VLESS)")
-        journal("complaint", user=user.name, telegram_id=uid, action=action, reason=reason, text=complaint[:500])
-        head = f"Complaint from <b>{html_escape(user.name)}</b>: {html_escape(complaint[:1000])}\n→ <b>{action}</b> ({html_escape(reason)})"
-        by_owner = uid == self.cfg.owner_id
+    def handle_complaint(self, user: User, uid: int | None, complaint: str, counted: bool = False,
+                         mail: tuple[str, str] | None = None) -> None:
+        """mail=(address, subject): the complaint came by e-mail and is answered by e-mail."""
+        by_owner = uid is not None and uid == self.cfg.owner_id
 
-        def reply(text: str) -> None:  # the owner gets the owner's version only
-            if not by_owner:
+        def reply(text: str) -> None:  # the owner gets the owner's version only (in Telegram)
+            if mail:
+                send_mail(self.cfg, mail[0], mail[1], text + "\n")
+            elif not by_owner and uid is not None:
                 self.tg.send(uid, text)
+
+        limit_key = uid if uid is not None else f"mail:{mail[0] if mail else user.name}"
+        if not counted and not self.complaint_allowed(limit_key):
+            return reply(T("too_many")) if mail else self.tg.send(uid, T("too_many"))
+        action, reason = classify(self.cfg, complaint, context="projects: proxy (MTProto + WEB proxy), vpn (VLESS)")
+        journal("complaint", user=user.name, telegram_id=uid, action=action, reason=reason, text=complaint[:500],
+                via="mail" if mail else "telegram")
+        via = " (by e-mail)" if mail else ""
+        head = (f"Complaint from <b>{html_escape(user.name)}</b>{via}: {html_escape(complaint[:1000])}\n"
+                f"→ <b>{action}</b> ({html_escape(reason)})")
 
         if action in ROTATIONS and not self.rotation_allowed():
             self.owner(head + "\nNot run: too many rotations from complaints this hour.")
@@ -1275,16 +1294,71 @@ class Bot:
         elif action in ROTATIONS:
             self.owner(head + "\nRunning it now.")
             reply(T("rotating"))
-            self.start_rotation(action, user.name, uid)
+            self.start_rotation(action, user.name, uid, say=reply if mail else None)
         elif action == "need_ip":
             self.owner(head + "\nThe IP may be blocked: run tools/oci-ip-swap (proxy) or tools/oci-vpn-ip --swap (VPN) from the other machine.")
             reply(T("owner_needed"))
         elif action == "none":
             self.owner(head)
-            self.send_links(uid, current_links(), prefix=T("current") + "\n\n")
+            if mail:
+                reply(T("current") + "\n\n" + plain_links(personal_links(self.cfg, current_links(), user)))
+            else:
+                self.send_links(uid, current_links(), prefix=T("current") + "\n\n")
         else:
             self.owner(head + "\nNo action taken.")
             reply(T("forwarded"))
+
+    def handle_mail(self, raw: bytes) -> bool:
+        """One unread message. True: done with it (mark read). False: not for us (left unread)."""
+        msg = email.message_from_bytes(raw, policy=email.policy.default)
+        sender = email.utils.parseaddr(str(msg.get("From", "")))[1].lower()
+        own = (imap_settings(self.cfg)["user"] or "").lower()
+        if not sender or sender == own:
+            return False
+        user = next((u for u in self.cfg.all_users() if u.email and u.email.lower() == sender), None)
+        if user is None:  # strangers: ignored, left as they are
+            journal("mail-ignored", sender_domain=sender.rpartition("@")[2][:80])
+            return False
+        auto = str(msg.get("Auto-Submitted", "no")).lower()
+        if auto != "no" or str(msg.get("Precedence", "")).lower() in ("bulk", "list", "junk"):
+            journal("mail-auto", user=user.name)
+            return True  # out-of-office and the like: read, never answered (no mail loops)
+        if self.cfg.get("IMAP_REQUIRE_AUTH", "yes").lower() not in ("no", "0", "false", "off") \
+                and not mail_authenticated(msg):
+            journal("mail-unauthenticated", user=user.name)
+            if sender not in self.mail_auth_told:
+                self.mail_auth_told.add(sender)
+                self.owner(f"An e-mail from the address of <b>{html_escape(user.name)}</b> did not pass SPF/DKIM/DMARC "
+                           "checks; ignored (IMAP_REQUIRE_AUTH).")
+            return True
+        subject = " ".join(str(msg.get("Subject", "")).split())[:120]
+        text = mail_text(msg)
+        complaint = (f"{subject}. {text}" if subject and text else subject or text)[:MAIL_TEXT_MAX]
+        re_subject = subject if subject.lower().startswith("re:") else f"Re: {subject or T('mail_subject')}"
+        if not complaint:
+            send_mail(self.cfg, sender, re_subject, T("describe") + "\n")
+            return True
+        self.handle_complaint(user, user.telegram_id, complaint, mail=(sender, re_subject))
+        return True
+
+    def mail_loop(self) -> None:
+        interval = max(30, int(self.cfg.get("IMAP_INTERVAL", "120") or 120))
+        st = imap_settings(self.cfg)
+        if not st["user"] or not st["password"]:
+            log("IMAP_ENABLED but no IMAP_USER/SMTP_USER or password: e-mail complaints are off")
+            return
+        while not self.stop.is_set():
+            try:
+                imap_poll(self.cfg, self.locked_mail, self.mail_skip)
+            except (imaplib.IMAP4.error, OSError, ValueError) as e:
+                log(f"imap: {e}")
+            except Exception as e:  # noqa: BLE001 — a bug must not stop the bot
+                log(f"imap ({type(e).__name__}): {e}")
+            self.stop.wait(interval)
+
+    def locked_mail(self, raw: bytes) -> bool:
+        with self.lock:
+            return self.handle_mail(raw)
 
     def handle_owner(self, uid: int, text: str) -> None:
         parts = text.split()
@@ -1387,6 +1461,8 @@ class Bot:
             self.sync_vpn_keys()
         except Exception as e:  # noqa: BLE001
             log(f"vpn keys at start failed: {e}")
+        if imap_enabled(self.cfg):
+            threading.Thread(target=self.mail_loop, daemon=True).start()
         log(f"bot started: {len(self.cfg.all_users())} user(s)")
         while not self.stop.is_set():
             try:
@@ -1398,10 +1474,11 @@ class Bot:
                 for upd in res.get("result", []):
                     offset = upd["update_id"] + 1
                     try:
-                        if "message" in upd:
-                            self.handle(upd["message"])
-                        elif "callback_query" in upd:
-                            self.handle_callback(upd["callback_query"])
+                        with self.lock:
+                            if "message" in upd:
+                                self.handle(upd["message"])
+                            elif "callback_query" in upd:
+                                self.handle_callback(upd["callback_query"])
                     except Exception as e:  # noqa: BLE001 — keep polling
                         log(f"handler error: {e}")
             except (urllib.error.URLError, OSError, ValueError) as e:
@@ -1414,6 +1491,75 @@ class Bot:
 
 # --------------------------------------------------------------------------------------
 # notifications (hook)
+
+
+# --------------------------------------------------------------------------------------
+# complaints by e-mail (IMAP, the bot's own mailbox)
+
+MAIL_TEXT_MAX = 2000
+
+
+def imap_settings(cfg: Config) -> dict:
+    return {"host": cfg.get("IMAP_HOST") or "imap.gmail.com", "port": int(cfg.get("IMAP_PORT") or 993),
+            "user": cfg.get("IMAP_USER") or cfg.get("SMTP_USER"),
+            "password": cfg.get("IMAP_PASSWORD") or cfg.get("SMTP_PASSWORD"),
+            "folder": cfg.get("IMAP_FOLDER") or "INBOX"}
+
+
+def imap_enabled(cfg: Config) -> bool:
+    return cfg.get("IMAP_ENABLED", "no").lower() in ("yes", "1", "true", "on")
+
+
+def imap_poll(cfg: Config, handle, skip: set) -> int:
+    """Unread messages: handle(raw) -> True marks the message read; False leaves it unread (and it is
+    not looked at again by this process). BODY.PEEK never marks anything by itself."""
+    st = imap_settings(cfg)
+    done = 0
+    with imaplib.IMAP4_SSL(st["host"], st["port"], ssl_context=ssl.create_default_context(), timeout=60) as m:
+        m.login(st["user"], st["password"])
+        m.select(st["folder"])
+        typ, data = m.uid("SEARCH", None, "UNSEEN")
+        if typ != "OK":
+            return 0
+        for muid in (data[0] or b"").split()[:50]:
+            if muid in skip:
+                continue
+            typ, parts = m.uid("FETCH", muid, "(BODY.PEEK[])")
+            raw = next((p[1] for p in parts or [] if isinstance(p, tuple) and len(p) > 1), None)
+            if typ != "OK" or raw is None:
+                continue
+            if handle(raw):
+                m.uid("STORE", muid, "+FLAGS", "(\\Seen)")
+                done += 1
+            else:
+                skip.add(muid)
+    return done
+
+
+def mail_authenticated(msg) -> bool:
+    """The receiving server's verdict (Authentication-Results): DMARC pass, or both SPF and DKIM pass.
+    Without it the From: address is only a claim."""
+    results = " ".join(str(h) for h in msg.get_all("Authentication-Results", [])).lower()
+    return "dmarc=pass" in results or ("spf=pass" in results and "dkim=pass" in results)
+
+
+def mail_text(msg) -> str:
+    """The new text of a reply: plain part, without quoted lines and the signature."""
+    part = msg.get_body(preferencelist=("plain",))
+    try:
+        text = part.get_content() if part is not None else ""
+    except (LookupError, ValueError):
+        text = ""
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s == "--" or re.match(r"^On\b.*wrote:$", s) or re.search(r"(написал[аи]?|wrote):$", s) \
+                or re.search(r"@[^\s>]+>:$", s):  # quote headers ("..., Name <a@b>:") end the new text
+            break
+        if s.startswith(">"):
+            continue
+        out.append(s)
+    return " ".join(x for x in out if x)[:MAIL_TEXT_MAX]
 
 
 def send_mail(cfg: Config, to: str, subject: str, body: str) -> bool:
