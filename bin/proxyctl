@@ -59,6 +59,8 @@ usage() {
 		  vpn-ip enable PRIVATE_IP   give the VPN its own public IP (secondary private IP
 		                             created in Oracle by tools/oci-vpn-ip)
 		  vpn-ip disable             VPN back on the main IP
+		  vpn-keys apply             reload personal VPN keys (kept by the bot)
+		  vpn-keys shared on|off     the old shared VPN link: keep working or turn off
 
 		Optional: Telegram bot and e-mail notifications (needs bot.env and allowlist)
 		  bot install | remove       install or remove the bot and the notification hook
@@ -362,6 +364,15 @@ main() {
 		enable) with_lock vpnip_enable "${2:-}" ;;
 		disable) with_lock vpnip_disable ;;
 		*) die "usage: proxyctl vpn-ip enable PRIVATE_IP | disable" ;;
+		esac
+		;;
+	vpn-keys)
+		require_root
+		load_all
+		case "${1:-}" in
+		apply) with_lock vpn_keys_apply ;;
+		shared) with_lock vpn_shared_set "${2:-}" ;;
+		*) die "usage: proxyctl vpn-keys apply | shared on|off" ;;
 		esac
 		;;
 	uninstall) cmd_uninstall "$@" ;;

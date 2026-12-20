@@ -3,6 +3,49 @@
 # Reality presents the real certificate of our own VPN hostname: unauthenticated
 # connections are passed to Caddy, which serves the cover site for that host.
 
+# Personal keys: the bot keeps one UUID per participant in its users.json ("vpn": {key: uuid});
+# root reads them here when rendering the Xray config. The shared VPN_UUID stays valid
+# while VPN_SHARED_UUID is on (default), so old links keep working during the move.
+PS_BOT_DB="${PS_BOT_DB:-/var/lib/proxy-stack-bot/users.json}"
+UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+
+vpn_shared_on() { [[ ! "${VPN_SHARED_UUID:-yes}" =~ ^(0|n|no|false|off)$ ]]; }
+
+vpn_personal_clients() { # "<uuid> <label>" per line; only well-formed UUIDs, labels [a-z0-9:._@-]
+	[[ -r "$PS_BOT_DB" ]] || return 0
+	jq -r '(.vpn // {}) | to_entries[] | select(.value | type == "string") | "\(.value) \(.key)"' "$PS_BOT_DB" 2>/dev/null |
+		while read -r u label; do
+			[[ "$u" =~ $UUID_RE ]] || continue
+			label="$(printf '%s' "${label,,}" | tr -c 'a-z0-9:._@-' '_' | head -c 64)"
+			printf '%s %s\n' "$u" "${label:-user}"
+		done
+}
+
+xray_clients_json() { # the "clients" array of the VLESS inbound
+	local out=() u label
+	if vpn_shared_on; then
+		out+=("{ \"id\": \"$VPN_UUID\", \"flow\": \"xtls-rprx-vision\", \"email\": \"default\" }")
+	fi
+	while read -r u label; do
+		[[ -n "$u" ]] && out+=("{ \"id\": \"$u\", \"flow\": \"xtls-rprx-vision\", \"email\": \"$label\" }")
+	done < <(vpn_personal_clients)
+	if ((${#out[@]} == 0)); then # never an empty list: the shared key stays until someone has their own
+		warn "VPN_SHARED_UUID is off but there are no personal keys: keeping the shared key"
+		out+=("{ \"id\": \"$VPN_UUID\", \"flow\": \"xtls-rprx-vision\", \"email\": \"default\" }")
+	fi
+	local IFS=,
+	printf '[ %s ]' "${out[*]}"
+}
+
+# The UUID local checks use: the shared one if it is on, else the first personal one.
+vpn_check_uuid() {
+	if vpn_shared_on; then printf '%s' "$VPN_UUID"; return; fi
+	local first
+	first="$(vpn_personal_clients | head -n1)"
+	printf '%s' "${first%% *}"
+	[[ -n "$first" ]] || printf '%s' "$VPN_UUID"
+}
+
 vpn_link() {
 	local name="${VPN_LINK_NAME:-vpn}"
 	printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#%s\n' \
@@ -30,7 +73,7 @@ render_xray_config() {
 		      "port": $PS_PORT_XRAY,
 		      "protocol": "vless",
 		      "settings": {
-		        "clients": [ { "id": "$VPN_UUID", "flow": "xtls-rprx-vision", "email": "default" } ],
+		        "clients": $(xray_clients_json),
 		        "decryption": "none"
 		      },
 		      "streamSettings": {
@@ -130,7 +173,7 @@ xray_check() {
 		  "outbounds": [ {
 		    "protocol": "vless",
 		    "settings": { "vnext": [ { "address": "$(host_addr "$(vpn_host)")", "port": ${VPN_PORT:-443},
-		      "users": [ { "id": "$VPN_UUID", "flow": "xtls-rprx-vision", "encryption": "none" } ] } ] },
+		      "users": [ { "id": "$(vpn_check_uuid)", "flow": "xtls-rprx-vision", "encryption": "none" } ] } ] },
 		    "streamSettings": { "network": "tcp", "security": "reality",
 		      "realitySettings": { "serverName": "$(vpn_host)", "fingerprint": "chrome",
 		        "publicKey": "$VPN_PUBLIC_KEY", "shortId": "$VPN_SHORT_ID" } }
@@ -150,6 +193,25 @@ xray_check() {
 		return 1
 	fi
 	info "VPN: end-to-end check passed"
+}
+
+# Personal keys changed (the bot added or revoked someone): new config, Xray restarted.
+vpn_keys_apply() {
+	is_true "${ENABLE_VPN:-}" || die "the VPN is not enabled"
+	xray_apply
+	journal vpn-keys "personal=$(vpn_personal_clients | wc -l) shared=$(vpn_shared_on && echo on || echo off)"
+}
+
+vpn_shared_set() { # on|off
+	case "${1:-}" in
+	on) cfg_set VPN_SHARED_UUID yes ;;
+	off) cfg_set VPN_SHARED_UUID no ;;
+	*) die "usage: proxyctl vpn-keys shared on|off" ;;
+	esac
+	VPN_SHARED_UUID="$([[ "$1" == on ]] && echo yes || echo no)"
+	vpn_keys_apply
+	[[ "$1" == off ]] && info "the shared VPN link (proxyctl links) no longer works; participants use their own"
+	return 0
 }
 
 xray_remove() {

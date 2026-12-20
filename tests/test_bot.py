@@ -218,7 +218,8 @@ class BotCase(unittest.TestCase):
                         mock.patch.object(bot, "current_links", return_value=dict(LINKS)),
                         mock.patch.object(bot, "run_action", return_value=(0, "rotated")),
                         mock.patch.object(bot, "run_proxyctl", return_value=(0, "all ok")),
-                        mock.patch.object(bot, "send_mail", return_value=True)]
+                        mock.patch.object(bot, "send_mail", return_value=True),
+                        mock.patch.object(bot, "run_vpn_keys", return_value=(0, "ok"))]
         self.mocks = [p.start() for p in self.patches]
         self.run_action = self.mocks[2]
         self.run_proxyctl = self.mocks[3]
@@ -631,6 +632,80 @@ class TestInvites(BotCase):
         self.assertIn(mock.call("setMyCommands", {"commands": self.bot.commands(bot.USER_MENU),
                                                   "scope": {"type": "chat", "chat_id": ALICE}}),
                       self.tg.call.call_args_list)
+
+    def vpn_uuid(self, uid):
+        return self.bot.cfg.db.data["vpn"][f"tg:{uid}"]
+
+    def test_personal_vpn_key_on_join(self):
+        run = self.mocks[5]
+        code = self.invite("Alice")
+        self.stranger(ALICE, f"/start {code}")
+        run.assert_called()
+        key = self.vpn_uuid(ALICE)
+        self.assertRegex(key, r"^[0-9a-f-]{36}$")
+        links = self.tg.to(ALICE)[1]
+        self.assertIn(f"vless://{key}@v.example:2053?security=reality#vpn", links)
+        self.assertNotIn("vless://uuid@", links)
+        self.assertIn("tg://webproxy", links)  # the rest unchanged
+        self.bot.handle(msg(ALICE, "/vpn"))
+        self.assertIn(f"vless://{key}@", self.tg.to(ALICE)[-1])
+        # the owner has a key of their own
+        self.assertNotEqual(self.vpn_uuid(OWNER), key)
+        self.assertEqual(sorted(self.bot.cfg.db.data["vpn_live"]), sorted(self.bot.cfg.db.data["vpn"].values()))
+
+    def test_key_not_handed_out_until_xray_has_it(self):
+        self.mocks[5].return_value = (1, "xray failed")
+        code = self.invite("Alice")
+        self.stranger(ALICE, f"/start {code}")
+        self.assertIn("vless://uuid@", self.tg.to(ALICE)[1])  # the shared link, which works
+        self.assertTrue(any("not applied" in t for t in self.tg.to(OWNER)))
+        self.mocks[5].return_value = (0, "ok")
+        self.bot.sync_vpn_keys()
+        self.bot.handle(msg(ALICE, "/vpn"))
+        self.assertIn(f"vless://{self.vpn_uuid(ALICE)}@", self.tg.to(ALICE)[-1])
+
+    def test_revoke_drops_only_that_key(self):
+        run = self.mocks[5]
+        for name, uid in (("Alice", ALICE), ("Bob", BOB)):
+            self.stranger(uid, f"/start {self.invite(name)}")
+        bob_key = self.vpn_uuid(BOB)
+        alice_key = self.vpn_uuid(ALICE)
+        calls = run.call_count
+        self.bot.handle(msg(OWNER, f"/revoke {ALICE}"))
+        self.assertEqual(run.call_count, calls + 1)  # Xray reloaded once
+        db = self.bot.cfg.db.data
+        self.assertNotIn(alice_key, db["vpn"].values())
+        self.assertNotIn(alice_key, db["vpn_live"])
+        self.assertEqual(self.vpn_uuid(BOB), bob_key)
+        self.assertIn("VPN key is removed", self.tg.to(OWNER)[-1])
+        self.run_action.assert_not_called()  # no rotation for everyone
+
+    def test_vpnkeys_command_sends_personal_links(self):
+        self.stranger(ALICE, f"/start {self.invite('Alice')}")
+        self.bot.handle(msg(ALICE, "alice@example.org"))
+        mail = self.mocks[4]
+        mail.reset_mock()
+        self.bot.handle(msg(OWNER, "/vpnkeys"))
+        self.assertTrue(self.tg.to(ALICE)[-1].startswith(bot.T("vpnkey_msg")))
+        self.assertIn(f"vless://{self.vpn_uuid(ALICE)}@", self.tg.to(ALICE)[-1])
+        self.assertNotIn("tg://", self.tg.to(ALICE)[-1])  # the VPN link only
+        self.assertEqual(mail.call_args.args[1], "alice@example.org")
+        self.assertIn(f"vless://{self.vpn_uuid(ALICE)}@", mail.call_args.args[3])
+        self.assertIn(f"vless://{self.vpn_uuid(OWNER)}@", self.tg.to(OWNER)[-2])
+        self.assertIn("Personal VPN links sent: 3.", self.tg.to(OWNER)[-1])
+
+    def test_broadcast_is_personal(self):
+        self.stranger(ALICE, f"/start {self.invite('Alice')}")
+        self.bot.handle(msg(OWNER, "/broadcast"))
+        self.assertIn(f"vless://{self.vpn_uuid(ALICE)}@", self.tg.to(ALICE)[-1])
+        self.assertIn(f"vless://{self.vpn_uuid(OWNER)}@", self.tg.to(OWNER)[-2])
+
+    def test_personal_keys_off(self):
+        self.bot.cfg.env["VPN_PERSONAL_KEYS"] = "no"
+        self.stranger(ALICE, f"/start {self.invite('Alice')}")
+        self.mocks[5].assert_not_called()
+        self.assertIn("vless://uuid@", self.tg.to(ALICE)[1])
+        self.assertNotIn("vpn", self.bot.cfg.db.data)
 
     def test_skip_then_normal_message_is_a_complaint(self):
         code = self.invite()

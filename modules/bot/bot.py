@@ -32,6 +32,7 @@ import smtplib
 import ssl
 import subprocess
 import sys
+import uuid
 import threading
 import time
 import urllib.error
@@ -154,17 +155,21 @@ TEXTS = {
                     "en": "Your request has been sent to the owner. If they decide to give you access, they will send you an invitation."},
     "access_dup": {"ru": "Запрос уже отправлен", "en": "Request already sent"},
     "access_busy": {"ru": "Сейчас слишком много запросов, попробуйте позже", "en": "Too many requests now, try later"},
+    "vpnkey_msg": {"ru": "Ваша личная ссылка на VPN. Замените ею старую в приложении VPN (старая общая скоро перестанет работать).",
+                   "en": "Your personal VPN link. Replace the old one in your VPN app with it (the old shared link will stop working soon)."},
     "how_to": {"ru": "Как подключить: /proxy, /web, /vpn или /start.", "en": "How to connect: /proxy, /web, /vpn or /start."},
     "owner_help": {
         "ru": "Команды владельца:\n/status — состояние сервера\n/rotate port proxy|vpn, /rotate domain proxy|vpn — ротация\n"
               "/broadcast — разослать текущие ссылки всем\n/invite &lt;имя&gt; — одноразовое приглашение\n"
               "/invites — открытые приглашения; /uninvite &lt;id или код&gt; — отменить\n"
               "/users — у кого есть доступ; /revoke &lt;ID или имя&gt; — убрать человека\n"
+              "/vpnkeys — разослать всем их личные ссылки VPN\n"
               "Жалоба от владельца — только через /broken &lt;текст&gt;.",
         "en": "Owner commands:\n/status — server status\n/rotate port proxy|vpn, /rotate domain proxy|vpn — rotation\n"
               "/broadcast — send current links to everyone\n/invite &lt;name&gt; — one-time invitation\n"
               "/invites — open invitations; /uninvite &lt;id or code&gt; — cancel one\n"
               "/users — who has access; /revoke &lt;id or name&gt; — remove a person\n"
+              "/vpnkeys — send everyone their personal VPN link\n"
               "A complaint from the owner goes through /broken &lt;text&gt; only.",
     },
     "owner_text": {"ru": "Это не команда. Жалоба — /broken &lt;текст&gt;; все команды — /help.",
@@ -181,6 +186,7 @@ TEXTS = {
     "cmd_admin": {"ru": "команды владельца", "en": "owner commands"},
     "cmd_status": {"ru": "состояние сервера", "en": "server status"},
     "cmd_rotate": {"ru": "ротация: port|domain proxy|vpn", "en": "rotation: port|domain proxy|vpn"},
+    "cmd_vpnkeys": {"ru": "разослать личные ссылки VPN", "en": "send personal VPN links"},
     "cmd_broadcast": {"ru": "разослать ссылки всем", "en": "send links to everyone"},
     "cmd_invite": {"ru": "пригласить: /invite имя", "en": "invite: /invite name"},
     "cmd_invites": {"ru": "открытые приглашения", "en": "open invitations"},
@@ -381,6 +387,34 @@ class UserDB:
             self.save()
             return True
         return False
+
+    # --- personal VPN keys: {"vpn": {key: uuid}, "vpn_live": [uuid...]}; root renders Xray from "vpn",
+    # "vpn_live" are the keys Xray had when the last sync succeeded (only those are handed out).
+    def vpn_ensure(self, keys: list[str]) -> bool:
+        vpn = self.data.setdefault("vpn", {})
+        new = [k for k in keys if k not in vpn]
+        for k in new:
+            vpn[k] = str(uuid.uuid4())
+        if new:
+            self.save()
+        return bool(new)
+
+    def vpn_drop(self, key: str) -> bool:
+        if self.data.get("vpn", {}).pop(key, None) is None:
+            return False
+        self.save()
+        return True
+
+    def vpn_live(self, uid: str | None) -> str | None:
+        u = self.data.get("vpn", {}).get(uid or "")
+        return u if u and u in self.data.get("vpn_live", []) else None
+
+    def vpn_mark_live(self) -> None:
+        self.data["vpn_live"] = sorted(self.data.get("vpn", {}).values())
+        self.save()
+
+    def vpn_pending(self) -> bool:
+        return sorted(self.data.get("vpn", {}).values()) != self.data.get("vpn_live", [])
 
     def set_email(self, uid: int, email: str | None) -> None:
         rec = self.record(uid)
@@ -628,6 +662,32 @@ def run_proxyctl(args: list[str], timeout: float = 60) -> tuple[int, str]:
     return run_cmd([PROXYCTL, *args], timeout)
 
 
+def run_vpn_keys() -> tuple[int, str]:
+    """Root re-reads the personal keys from users.json and restarts Xray (proxyctl bot-action vpn_keys)."""
+    rc, out = run_cmd(["systemctl", "start", "proxy-stack-action@vpn_keys.service"], timeout=180)
+    return rc, out or ("ok" if rc == 0 else "see: journalctl -u proxy-stack-action@vpn_keys")
+
+
+def vpn_key(u: "User") -> str | None:
+    if u.telegram_id is not None:
+        return f"tg:{u.telegram_id}"
+    return f"mail:{u.email.lower()}" if u.email else None
+
+
+def personal_links(cfg: "Config", links: dict, u: "User | None") -> dict:
+    """The VPN link with this person's own key, once Xray has it; otherwise the links as they are."""
+    if not links.get("vless") or u is None or cfg.db is None or not personal_keys_on(cfg):
+        return links
+    key = cfg.db.vpn_live(vpn_key(u))
+    if not key:
+        return links
+    return {**links, "vless": re.sub(r"^vless://[^@]+@", f"vless://{key}@", links["vless"])}
+
+
+def personal_keys_on(cfg: "Config") -> bool:
+    return cfg.get("VPN_PERSONAL_KEYS", "yes").lower() not in ("no", "0", "false", "off")
+
+
 def run_action(action: str) -> tuple[int, str]:
     """Rotation outside the bot's sandbox: a oneshot unit runs 'proxyctl bot-action <action>'.
     systemctl start waits for a oneshot unit and fails if it fails."""
@@ -745,7 +805,7 @@ def parse_classification(content: str) -> tuple[str, str]:
 
 
 OWNER_COMMANDS = {"/admin", "/status", "/rotate", "/broadcast", "/invite", "/invites", "/uninvite", "/users",
-                  "/revoke"}
+                  "/revoke", "/vpnkeys"}
 USER_MENU = ("links", "proxy", "web", "vpn", "broken", "email", "diy", "help")
 DEFAULT_PROJECT_URL = "https://github.com/DaniilLuchkin/proxy-stack"
 # Complaint buttons under the links: callback_data -> text key; the classifier gets the label as context.
@@ -755,7 +815,8 @@ ACCESS_TEXT_MAX = 500
 ACCESS_TTL = 1800  # s: how long a press waits for the request text
 PRESS_COOLDOWN = 600  # s: a second press by the same person within this time is "already received"
 PENDING_TTL = 1800  # s: how long a press waits for the description
-OWNER_MENU = ("admin", "status", "rotate", "broadcast", "invite", "invites", "uninvite", "users", "revoke")
+OWNER_MENU = ("admin", "status", "rotate", "broadcast", "invite", "invites", "uninvite", "users", "revoke",
+              "vpnkeys")
 
 
 class Bot:
@@ -783,7 +844,8 @@ class Bot:
     def send_links(self, uid: int, links: dict, only: str | None = None, prefix: str = "",
                    guide: bool = False, suffix: str = "", buttons: bool = False) -> None:
         """Plain text: no parse_mode, no previews; the links themselves are never buttons.
-        buttons=True adds the complaint buttons under the message."""
+        buttons=True adds the complaint buttons under the message. The VPN link is this person's own."""
+        links = personal_links(self.cfg, links, self.user_by_id(uid))
         if not links:
             suffix = ""
             buttons = False
@@ -814,6 +876,48 @@ class Bot:
         self.send_links(uid, current_links(), guide=True, buttons=True)
         self.tg.send(uid, self.commands_text(uid) + (("\n\n" + extra) if extra else ""))
         self.tg.send(uid, self.diy_text(), html=False)
+
+    def sync_vpn_keys(self) -> bool:
+        """Every participant gets a key; if any key is new or gone, root reloads Xray. True if all are live."""
+        db = self.cfg.db
+        if db is None or not personal_keys_on(self.cfg):
+            return False
+        try:
+            if self.cfg.owner_id:
+                self.owner_user()  # the owner is a participant: a key of their own too
+            db.vpn_ensure([k for k in (vpn_key(u) for u in self.cfg.all_users()) if k])
+            if not db.vpn_pending():
+                return True
+            rc, out = run_vpn_keys()
+            journal("vpn-keys", rc=rc)
+            if rc == 0:
+                db.vpn_mark_live()
+                return True
+            log(f"vpn keys sync failed: {out[-300:]}")
+            self.owner(f"Personal VPN keys were not applied (exit {rc}); people keep the shared link.\n"
+                       f"<pre>{html_escape(out[-800:])}</pre>")
+        except OSError as e:
+            log(f"vpn keys: {e}")
+        return False
+
+    def send_vpn_keys(self) -> int:
+        """/vpnkeys: each participant gets their own VPN link (Telegram and e-mail). Not automatic."""
+        links = current_links()
+        if not links.get("vless") or not self.sync_vpn_keys():
+            return 0
+        sent = 0
+        for u in self.cfg.all_users():
+            mine = personal_links(self.cfg, links, u)
+            if mine["vless"] == links["vless"]:
+                continue
+            if u.telegram_id is not None:
+                self.tg.send(u.telegram_id, T("vpnkey_msg") + "\n\n" + format_links(mine, "vless", guide=True), html=False)
+                sent += 1
+            if u.email and send_mail(self.cfg, u.email, self.cfg.get("MAIL_SUBJECT") or T("mail_subject"),
+                                     T("vpnkey_msg") + "\n\n" + plain_links({"vless": mine["vless"]}) + "\n"):
+                sent += 1
+        journal("vpn-keys-sent", recipients=sent)
+        return sent
 
     def owner_user(self) -> User:
         db, uid = self.cfg.db, self.cfg.owner_id
@@ -958,6 +1062,7 @@ class Bot:
             name = inv["name"]
             self.owner(f"<b>{html_escape(name)}</b> joined by invitation: id <code>{uid}</code> ({who})")
             self.set_commands(uid)
+            self.sync_vpn_keys()
             self.greet(uid, T("welcome", name=name), extra=T("ask_email"))
             return
         self.tg.send(uid, T("invite_bad"))
@@ -1185,6 +1290,10 @@ class Bot:
             return self.start_rotation(action, "owner", uid)
         if cmd in ("/invite", "/invites", "/uninvite", "/users", "/revoke"):
             return self.handle_owner_users(uid, cmd, text.partition(" ")[2].strip())
+        if cmd == "/vpnkeys":
+            n = self.send_vpn_keys()
+            return self.tg.send(uid, f"Personal VPN links sent: {n}." if n else
+                                "Nothing sent: no VPN, personal keys are off (VPN_PERSONAL_KEYS) or not applied yet.")
         if cmd == "/broadcast":
             links = current_links()
             n = broadcast(self.cfg, self.tg, T("ev_default"), links)
@@ -1241,9 +1350,13 @@ class Bot:
             db.remove_user(u.telegram_id)
             self.drop_commands(u.telegram_id)
             journal("revoked", telegram_id=u.telegram_id, name=u.name)
+            vpn_note = "links they already have keep working until the next rotation."
+            if personal_keys_on(self.cfg) and db.vpn_drop(vpn_key(u) or ""):
+                vpn_note = ("their own VPN key is " + ("removed (Xray reloaded); " if self.sync_vpn_keys()
+                                                      else "NOT removed yet (Xray reload failed); ")
+                            + "proxy links and the shared VPN link (if on) keep working until the next rotation.")
             return self.tg.send(uid, f"Removed: {html_escape(u.name)} (<code>{u.telegram_id}</code>). "
-                                     "The bot no longer answers them; links they already have keep working "
-                                     "until the next rotation.")
+                                     f"The bot no longer answers them; {vpn_note}")
 
     # --- loop
     def run(self) -> None:
@@ -1252,6 +1365,10 @@ class Bot:
             self.setup_commands()
         except Exception as e:  # noqa: BLE001 — the menu is a convenience; polling matters
             log(f"command menu setup failed: {e}")
+        try:
+            self.sync_vpn_keys()
+        except Exception as e:  # noqa: BLE001
+            log(f"vpn keys at start failed: {e}")
         log(f"bot started: {len(self.cfg.all_users())} user(s)")
         while not self.stop.is_set():
             try:
@@ -1310,9 +1427,10 @@ def send_mail(cfg: Config, to: str, subject: str, body: str) -> bool:
 
 def broadcast(cfg: Config, tg: Telegram | None, title: str, links: dict) -> int:
     sent = 0
-    text = f"{title}\n\n" + format_links(links) + "\n\n" + T("how_to")
-    body = f"{title}\n\n{plain_links(links)}\n\n{T('mail_hint')}\n"
     for u in cfg.all_users():
+        mine = personal_links(cfg, links, u)
+        text = f"{title}\n\n" + format_links(mine) + "\n\n" + T("how_to")
+        body = f"{title}\n\n{plain_links(mine)}\n\n{T('mail_hint')}\n"
         if tg and u.telegram_id is not None:
             tg.send(u.telegram_id, text, html=False)
             sent += 1

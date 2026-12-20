@@ -8,6 +8,7 @@ PS_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PS_ROOT
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+export PS_BOT_DB="$TMP/bot-users.json"
 export PS_ETC="$TMP/etc" PS_STATE_DIR="$TMP/state" PS_LOG_DIR="$TMP/log" PS_SITE_DIR="$TMP/site" PS_LOCK="$TMP/lock"
 
 # shellcheck source=../lib/common.sh
@@ -133,6 +134,33 @@ render_mtg_config >"$TMP/mtg.toml"
 t "mtg: loopback bind" grep -q "bind-to = \"127.0.0.1:$PS_PORT_MTG\"" "$TMP/mtg.toml"
 render_xray_config >"$TMP/xray.json"
 t "xray: valid json" jq -e . "$TMP/xray.json"
+t "xray: only the shared key without a bot" jq -e '.inbounds[0].settings.clients == [{"id":"11111111-2222-4333-8444-555555555555","flow":"xtls-rprx-vision","email":"default"}]' "$TMP/xray.json"
+cat >"$PS_BOT_DB" <<'JSON'
+{"users": [], "invites": [], "vpn": {
+ "tg:1001": "aaaaaaaa-1111-4222-8333-444444444444",
+ "mail:Carol@Example.org": "bbbbbbbb-1111-4222-8333-444444444444",
+ "tg:1002": "not-a-uuid\", \"id\": \"x",
+ "tg:1003\"}]": "cccccccc-1111-4222-8333-444444444444",
+ "tg:1004": 5}}
+JSON
+render_xray_config >"$TMP/xray-keys.json"
+t "keys: config is valid json" jq -e . "$TMP/xray-keys.json"
+eq "keys: shared + 3 well-formed personal keys" "11111111-2222-4333-8444-555555555555 aaaaaaaa-1111-4222-8333-444444444444 bbbbbbbb-1111-4222-8333-444444444444 cccccccc-1111-4222-8333-444444444444" \
+	"$(jq -r '[.inbounds[0].settings.clients[].id] | sort | join(" ")' "$TMP/xray-keys.json")"
+eq "keys: labels cleaned" "default mail:carol@example.org tg:1001 tg:1003___" \
+	"$(jq -r '[.inbounds[0].settings.clients[].email] | sort | join(" ")' "$TMP/xray-keys.json")"
+eq "keys: check uses the shared key" 11111111-2222-4333-8444-555555555555 "$(vpn_check_uuid)"
+VPN_SHARED_UUID=no
+render_xray_config >"$TMP/xray-keys.json"
+nt "keys: shared key off" jq -e '.inbounds[0].settings.clients[] | select(.id == "11111111-2222-4333-8444-555555555555")' "$TMP/xray-keys.json"
+eq "keys: check uses a personal key" aaaaaaaa-1111-4222-8333-444444444444 "$(vpn_check_uuid)"
+echo '{"users": [], "vpn": {}}' >"$PS_BOT_DB"
+eq "keys: shared kept when nobody has a key" 11111111-2222-4333-8444-555555555555 \
+	"$(render_xray_config 2>/dev/null | jq -r '.inbounds[0].settings.clients[0].id')"
+echo 'broken' >"$PS_BOT_DB"
+eq "keys: unreadable bot file -> shared key only" 1 "$(render_xray_config 2>/dev/null | jq '.inbounds[0].settings.clients | length')"
+VPN_SHARED_UUID=""
+rm -f "$PS_BOT_DB"
 render_tproxy_config >"$TMP/tproxy.json"
 t "tproxy: valid json" jq -e '.public_hostname == "www.p.example.com"' "$TMP/tproxy.json"
 generate_site "$PS_SITE_DIR"
@@ -391,10 +419,11 @@ read -r pass fail <"$TMP/sub.counts"
 
 echo "bot module (shell side)"
 sudo_cmds="$(bot_sudo_commands)"
-eq "sudoers: 4 action units + 2 read-only commands" 6 "$(tr ',' '\n' <<<"$sudo_cmds" | wc -l)"
+eq "sudoers: 5 action units + 2 read-only commands" 7 "$(tr ',' '\n' <<<"$sudo_cmds" | wc -l)"
 t "sudoers: no bare proxyctl rotate" bash -c '! grep -q "proxyctl rotate" <<<"$1"' _ "$sudo_cmds"
 t "sudoers: every entry is an absolute path" bash -c 'tr , "\n" <<<"$1" | grep -qv "^/" && exit 1 || exit 0' _ "$sudo_cmds"
 t "bot_action refuses unknown action" bash -c '! (source "$1/lib/common.sh"; source "$1/modules/bot/bot.sh"; bot_action rotate_ip)' _ "$PS_ROOT"
+t "sudoers: vpn_keys unit" grep -q 'proxy-stack-action@vpn_keys.service' <<<"$sudo_cmds"
 t "bot_action refuses empty action" bash -c '! (source "$1/lib/common.sh"; source "$1/modules/bot/bot.sh"; bot_action "")' _ "$PS_ROOT"
 t "action unit runs proxyctl bot-action %i" grep -qx 'ExecStart=/usr/local/bin/proxyctl bot-action %i' "$PS_ROOT/systemd/proxy-stack-action@.service"
 # The hook: an executable in hooks.d gets <event> <links.json> <details> and passes them to bot.py notify.

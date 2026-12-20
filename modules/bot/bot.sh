@@ -20,6 +20,7 @@ bot_sudo_commands() {
 	for a in $BOT_ACTIONS; do
 		out+=("/usr/bin/systemctl start proxy-stack-action@$a.service")
 	done
+	out+=("/usr/bin/systemctl start proxy-stack-action@vpn_keys.service")
 	out+=("$PS_BIN_DIR/proxyctl links --json" "$PS_BIN_DIR/proxyctl status")
 	local IFS=,
 	printf '%s' "${out[*]}"
@@ -27,6 +28,11 @@ bot_sudo_commands() {
 
 # Called by proxy-stack-action@<action>.service.
 bot_action() { # bot_action <action>
+	if [[ "${1:-}" == vpn_keys ]]; then # the bot changed the personal VPN keys
+		journal bot-action vpn_keys
+		vpn_keys_apply
+		return
+	fi
 	contains_word "$BOT_ACTIONS" "${1:-}" || die "unknown action: ${1:-}"
 	local kind="${1#rotate_}"
 	journal bot-action "$1"

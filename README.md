@@ -225,6 +225,8 @@ INVITE_TTL_HOURS=72
 INVITE_ATTEMPTS_PER_HOUR=5
 # access requests from strangers ("Request access" after /start): in total per hour
 ACCESS_REQUESTS_PER_HOUR=5
+# personal VPN keys: one VLESS UUID per participant (no = everyone shares one link)
+VPN_PERSONAL_KEYS=yes
 ```
 
 `/etc/proxy-stack/allowlist` — **optional** (`bot install` creates it empty): one person per line: Telegram user id (or `-`), e-mail (or `-`), name. Useful for people who will not use the bot (e-mail only, `-` as id).
@@ -248,6 +250,14 @@ sudo proxyctl bot remove       # bot.env, allowlist and users.json are kept
 - A used, cancelled, expired or unknown code gets a polite refusal, and the owner is told who tried. Unknown people have `INVITE_ATTEMPTS_PER_HOUR` attempts per hour (six times that in total); everything else they send is ignored.
 - `/invites` — open invitations with a short id; `/uninvite <id or code>` — cancel one.
 - `/users` — name, id, e-mail, date (invited) or `allowlist`; `/revoke <id or name>` — the bot stops answering that person and stops sending them links. Links they already have work until the next rotation (`/rotate domain …` if needed). People from the allowlist file are removed by editing the file and `sudo systemctl restart proxy-stack-bot`.
+
+**Personal VPN keys.** Every participant (and the owner) gets an own Xray client UUID, so their VPN link is personal: `/links`, `/vpn`, `/start`, broadcasts and e-mails carry it. The bot keeps the keys in `users.json` (`"vpn"`); root reads them when it renders the Xray config (`proxyctl bot-action vpn_keys`, the one extra unit the bot may start). A key is handed out only after Xray has accepted it. `/revoke` removes only that person's key and reloads Xray — nobody else's link changes (a reload drops open VPN connections for a second). Moving over:
+
+1. after the update: `sudo proxyctl bot install` (new sudo rule), then `sudo systemctl restart proxy-stack-bot` — keys are created and Xray reloaded;
+2. the owner sends `/vpnkeys`: everyone gets their personal VPN link (Telegram and e-mail) — never automatic;
+3. once people have switched: `sudo proxyctl vpn-keys shared off` — the old shared link (`proxyctl links`) stops working (`shared on` brings it back).
+
+`VPN_PERSONAL_KEYS=no` in bot.env turns the feature off (everyone gets the shared link).
 
 
 LLM: the model is a pinned dated release (not `-latest`, which moves, and not `:free`, which is rate-limited). To use DeepSeek directly instead of OpenRouter: `LLM_BASE_URL=https://api.deepseek.com`, `LLM_MODEL=deepseek-flash`, `LLM_API_KEY` from platform.deepseek.com. Requests to OpenRouter carry only the neutral header `X-Title: proxy-stack bot`; `HTTP-Referer` only if you set `LLM_APP_URL`. Nothing about the owner. If the provider rejects JSON mode, the request is repeated without it; anything that is not one of the actions becomes `escalate`.
