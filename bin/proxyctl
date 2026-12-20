@@ -28,6 +28,8 @@ source "$PS_ROOT/modules/vpn/xray.sh"
 source "$PS_ROOT/lib/rotate.sh"
 # shellcheck source=../lib/vpnip.sh
 source "$PS_ROOT/lib/vpnip.sh"
+# shellcheck source=../lib/health.sh
+source "$PS_ROOT/lib/health.sh"
 # shellcheck source=../modules/bot/bot.sh
 source "$PS_ROOT/modules/bot/bot.sh"
 
@@ -56,6 +58,8 @@ usage() {
 		  rotate domain proxy|vpn    move to the next unused domain of the pool
 		  rotate ip                  how to replace the public IP (Oracle)
 		  ip-sync [--quiet]          follow a changed public IP: DNS, --nat-info, configs
+		  health [--check]           restart services that hang (timer: every 2 min);
+		                             --check only reports
 		  vpn-ip enable PRIVATE_IP   give the VPN its own public IP (secondary private IP
 		                             created in Oracle by tools/oci-vpn-ip)
 		  vpn-ip disable             VPN back on the main IP
@@ -206,12 +210,12 @@ cmd_install() {
 	load_all
 
 	install -m 0644 "$PS_ROOT/systemd/proxy-stack-ipwatch.service" "$PS_ROOT/systemd/proxy-stack-ipwatch.timer" \
-		/etc/systemd/system/
+		"$PS_ROOT/systemd/proxy-stack-health.service" "$PS_ROOT/systemd/proxy-stack-health.timer" /etc/systemd/system/
 	ln -sf "$PS_ROOT/bin/proxyctl" "$PS_BIN_DIR/proxyctl"
 
 	apply_all
 	systemctl daemon-reload
-	systemctl enable -q --now proxy-stack-ipwatch.timer
+	systemctl enable -q --now proxy-stack-ipwatch.timer proxy-stack-health.timer
 	journal install "components=mtg:$ENABLE_MTG,webproxy:$ENABLE_WEBPROXY,vpn:$ENABLE_VPN"
 
 	info "waiting for certificates"
@@ -242,7 +246,7 @@ cmd_status() {
 	printf 'Port pool:     %s\n' "${PORT_POOL:-}"
 	echo
 	local u
-	for u in haproxy caddy mtg mtproxy tproxy-server xray proxy-stack-ipwatch.timer proxy-stack-vpn-ip; do
+	for u in haproxy caddy mtg mtproxy tproxy-server xray proxy-stack-ipwatch.timer proxy-stack-health.timer proxy-stack-vpn-ip; do
 		systemctl list-unit-files "$u*" >/dev/null 2>&1 || continue
 		printf '%-28s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"
 	done
@@ -286,9 +290,9 @@ cmd_uninstall() {
 	webproxy_remove
 	xray_remove
 	bot_remove
-	systemctl disable -q --now caddy.service proxy-stack-ipwatch.timer proxy-stack-firewall.service \
+	systemctl disable -q --now caddy.service proxy-stack-ipwatch.timer proxy-stack-health.timer proxy-stack-firewall.service \
 		proxy-stack-vpn-ip.service 2>/dev/null || true
-	rm -f /etc/systemd/system/{caddy,proxy-stack-ipwatch,proxy-stack-firewall,proxy-stack-vpn-ip}.{service,timer} \
+	rm -f /etc/systemd/system/{caddy,proxy-stack-ipwatch,proxy-stack-health,proxy-stack-firewall,proxy-stack-vpn-ip}.{service,timer} \
 		/etc/systemd/system/haproxy.service.d/proxy-stack-vpn-ip.conf
 	rm -f "$PS_BIN_DIR/caddy" "$PS_BIN_DIR/proxyctl"
 	systemctl stop haproxy.service 2>/dev/null || true
@@ -365,6 +369,17 @@ main() {
 		disable) with_lock vpnip_disable ;;
 		*) die "usage: proxyctl vpn-ip enable PRIVATE_IP | disable" ;;
 		esac
+		;;
+	health)
+		require_root
+		load_all
+		if [[ "${1:-}" == --check ]]; then
+			health_check_only
+		else
+			exec 9>"$PS_LOCK" # a rotation restarts services itself: skip this pass while one runs
+			flock -n 9 || { info "another proxy-stack operation is running; skipped"; exit 0; }
+			health_once
+		fi
 		;;
 	vpn-keys)
 		require_root

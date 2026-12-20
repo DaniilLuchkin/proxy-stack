@@ -24,7 +24,7 @@ CADDY="$(bin caddy)" MTG="$(bin mtg)" XRAY="$(bin xray)" HAPROXY="$(bin haproxy)
 
 # shellcheck source=../lib/common.sh
 source "$PS_ROOT/lib/common.sh"
-for f in versions frontend rotate vpnip; do
+for f in versions frontend rotate vpnip health; do
 	# shellcheck source=/dev/null
 	source "$PS_ROOT/lib/$f.sh"
 done
@@ -120,10 +120,16 @@ curl -s -o /dev/null --max-time 5 --noproxy '' --socks5-hostname 127.0.0.1:10809
 	fail=1
 }
 
+# proxyctl health probes against the real services (a real TLS answer through each).
+expect "health: Caddy answers" ok "$(health_probe_caddy && echo ok)"
+expect "health: mtg answers (PROXY protocol + domain fronting)" ok "$(health_probe_mtg && echo ok)"
+expect "health: Xray answers (PROXY protocol + Reality fallback)" ok "$(health_probe_xray && echo ok)"
+
 # mtg is really in the path: without it the mtg host gets no answer.
 kill "${pids[1]}"
 sleep 1
 expect "443 SNI p.test without mtg -> no cover site" "" "$(subject 20443 p.test)"
+expect "health: stopped mtg is noticed" fail "$(health_probe_mtg && echo ok || echo fail)"
 
 if ((fail)); then
 	for l in caddy mtg xray haproxy client; do

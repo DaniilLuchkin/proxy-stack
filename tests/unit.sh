@@ -13,7 +13,7 @@ export PS_ETC="$TMP/etc" PS_STATE_DIR="$TMP/state" PS_LOG_DIR="$TMP/log" PS_SITE
 
 # shellcheck source=../lib/common.sh
 source "$PS_ROOT/lib/common.sh"
-for f in versions system frontend dns oci rotate vpnip watch; do
+for f in versions system frontend dns oci rotate vpnip watch health; do
 	# shellcheck source=/dev/null
 	source "$PS_ROOT/lib/$f.sh"
 done
@@ -396,6 +396,80 @@ open(sys.argv[1],"w").write(str(s.getsockname()[1])); time.sleep(30)' "$W/port" 
 	nt "telegram: token not in arguments" grep -q 'secret-token' "$W/curl.args"
 	t "telegram: chat id and text sent" grep -q 'chat_id=42 --data-urlencode text=\[proxy-watch\] test' "$W/curl.args"
 	kill "$lsn" 2>/dev/null || true
+	echo "$pass $fail" >"$TMP/sub.counts"
+)
+read -r pass fail <"$TMP/sub.counts"
+
+echo "health: hung services are restarted (simulated)"
+(
+	H="$TMP/health"
+	mkdir -p "$H"
+	PS_HEALTH_STATE="$H/state"
+	ENABLE_MTG=yes ENABLE_WEBPROXY=yes ENABLE_VPN=yes
+	HEALTH_FAILS=2 HEALTH_MAX_RESTARTS=3
+	info() { :; }
+	journal() { :; }
+	health_notify() { echo "$1" >>"$H/notes"; }
+	systemctl() {
+		case "$1" in
+		restart) echo "$2" >>"$H/restarts" ;;
+		is-enabled) [[ -f "$H/bot-enabled" ]] ;;
+		is-active) echo active ;;
+		esac
+	}
+	for s in caddy mtg mtproxy tproxy-server xray haproxy proxy-stack-bot; do
+		eval "health_probe_$s() { ! grep -qx $s \"\$H/down\" 2>/dev/null; }"
+	done
+	: >"$H/down"
+	eq "services, bot not installed" "caddy mtg mtproxy tproxy-server xray haproxy" "$(health_services | xargs)"
+	touch "$H/bot-enabled"
+	eq "services with the bot" "caddy mtg mtproxy tproxy-server xray haproxy proxy-stack-bot" "$(health_services | xargs)"
+	t "all answer -> ok" health_once
+	echo xray >"$H/down"
+	eq "1st failure: counted only" "xray fail 1" "$(HEALTH_NOW=1000 health_once | grep xray)"
+	nt "no restart after one failure" test -s "$H/restarts"
+	eq "2nd failure: restart" "xray restarted" "$(HEALTH_NOW=1120 health_once | grep xray)"
+	eq "only xray restarted" xray.service "$(cat "$H/restarts")"
+	t "owner told" grep -q 'xray did not answer 2 checks in a row (state: active); restarted it' "$H/notes"
+	nt "others untouched" grep -qv xray "$H/restarts"
+	HEALTH_NOW=1240 health_once >/dev/null || true
+	HEALTH_NOW=1360 health_once >/dev/null || true
+	HEALTH_NOW=1480 health_once >/dev/null || true
+	HEALTH_NOW=1600 health_once >/dev/null || true
+	eq "three restarts within the hour" 3 "$(wc -l <"$H/restarts")"
+	HEALTH_NOW=1720 health_once >/dev/null || true
+	eq "limit reached: gives up" "xray gave-up" "$(HEALTH_NOW=1840 health_once | grep xray)"
+	HEALTH_NOW=1960 health_once >/dev/null || true
+	HEALTH_NOW=2080 health_once >/dev/null || true
+	eq "no more restarts after giving up" 3 "$(wc -l <"$H/restarts")"
+	eq "one give-up message" 1 "$(grep -c 'not restarting it again' "$H/notes")"
+	: >"$H/down"
+	eq "answers again" "xray ok" "$(HEALTH_NOW=2200 health_once | grep xray)"
+	t "owner told it is back" grep -qx 'xray answers again' "$H/notes"
+	echo proxy-stack-bot >"$H/down"
+	HEALTH_NOW=5000 health_once >/dev/null || true
+	eq "hung bot restarted" "proxy-stack-bot restarted" "$(HEALTH_NOW=5120 health_once | grep bot)"
+	echo xray >"$H/down"
+	HEALTH_NOW=9000 health_once >/dev/null || true
+	eq "an hour later restarts are allowed again" "xray restarted" "$(HEALTH_NOW=9120 health_once | grep xray)"
+	n="$(wc -l <"$H/restarts")"
+	eq "check-only reports" "xray FAIL" "$(health_check_only | grep xray)"
+	eq "check-only restarts nothing" "$n" "$(wc -l <"$H/restarts")"
+	echo "$pass $fail" >"$TMP/sub.counts"
+)
+read -r pass fail <"$TMP/sub.counts"
+
+echo "health: real probes"
+(
+	HEALTH_TIMEOUT=3
+	PS_BOT_HEARTBEAT="$TMP/hb"
+	nt "bot heartbeat missing -> fail" health_probe_proxy-stack-bot
+	touch "$PS_BOT_HEARTBEAT"
+	t "fresh heartbeat -> ok" health_probe_proxy-stack-bot
+	touch -d '10 minutes ago' "$PS_BOT_HEARTBEAT"
+	nt "old heartbeat -> fail" health_probe_proxy-stack-bot
+	nt "closed port -> fail" health_tcp 127.0.0.1 1
+	nt "no HTTP answer -> fail" health_http_code http://127.0.0.1:1/
 	echo "$pass $fail" >"$TMP/sub.counts"
 )
 read -r pass fail <"$TMP/sub.counts"

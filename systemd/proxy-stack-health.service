@@ -1,0 +1,10 @@
+[Unit]
+Description=proxy-stack: restart services that run but do not answer
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/proxyctl health
+# exit code 1 only means "something was not healthy"
+SuccessExitStatus=1
+TimeoutStartSec=5min

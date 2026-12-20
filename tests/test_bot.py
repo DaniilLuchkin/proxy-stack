@@ -903,6 +903,7 @@ class TestPollingLoop(unittest.TestCase):
                 mock.patch.object(bot, "http_json", side_effect=fake_http), mock.patch.object(bot, "log"), \
                 mock.patch.object(b.stop, "wait", return_value=False):
             b.run()
+            self.assertTrue((Path(d) / "heartbeat").exists())  # proxyctl health watches it
 
         polls = [c for c in calls if c[0] == "getUpdates"]
         self.assertEqual(len(polls), 4)
@@ -915,6 +916,17 @@ class TestPollingLoop(unittest.TestCase):
         sends = [c[1] for c in calls if c[0] == "sendMessage"]
         self.assertEqual([m["chat_id"] for m in sends], [ALICE, BOB])  # the stranger got nothing
         self.assertTrue(all(c[2] == 30 for c in calls if c[0] == "sendMessage"))
+
+    def test_owner_note(self):
+        sent = []
+        tg = mock.Mock()
+        tg.send.side_effect = lambda *a, **k: sent.append((a, k))
+        with mock.patch.object(bot.Config, "load", return_value=make_cfg({"BOT_TOKEN": "1:x"})), \
+                mock.patch.object(bot, "Telegram", return_value=tg):
+            self.assertEqual(bot.main(["bot.py", "owner-note", "xray", "restarted"]), 0)
+        self.assertEqual(sent, [((OWNER, "[health] xray restarted"), {"html": False})])
+        with mock.patch.object(bot.Config, "load", return_value=make_cfg()):
+            self.assertEqual(bot.owner_note("x"), 1)  # no token: nothing sent
 
     def test_unexpected_error_does_not_spin(self):
         b = bot.Bot(make_cfg(), bot.Telegram("x"))

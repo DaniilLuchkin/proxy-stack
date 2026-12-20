@@ -161,6 +161,8 @@ proxyctl domains add new1.example new2.example
 
 **IP rotation (Oracle Cloud).** A server loses internet access while its only public IP is replaced, so the swap runs from another machine: `tools/oci-ip-swap --config oci.env`. The server notices its new IP within a minute and updates DNS and its configs by itself.
 
+**Hung services.** A timer (`proxy-stack-health.timer`, every 2 minutes) checks that each service answers, not only that it runs: HAProxy (TCP on 443), Caddy (TLS + HTTP), mtg and Xray (a real TLS request through them, which they pass to the cover site), the WEB proxy (`/readyz`) and MTProxy, and the bot (it touches a heartbeat file after every Telegram poll). After 2 failed checks in a row the service is restarted; at most 3 restarts per service per hour, then only a message. The owner gets each restart and recovery from the bot (if installed). `sudo proxyctl health --check` only reports. Settings in `/etc/proxy-stack/config.env`: `HEALTH_FAILS=2`, `HEALTH_MAX_RESTARTS=3`. It is installed by `proxyctl install` (run it again after an update).
+
 **Watcher (level 2).** `tools/oci-watch --config watch.env` — one check and, if needed, one recovery step; `--check` only reports. Settings are described at the top of `lib/watch.sh`; timer example: `systemd/proxy-watch.service`, `systemd/proxy-watch.timer`.
 
 **Separate IP for the VPN (Oracle Cloud).** So that blocking one IP does not take down both projects, the VPN can get its own public IP on the same server: a secondary private IP on the same network card plus a *reserved* public IP (free in Oracle Cloud; limit 50 per region).

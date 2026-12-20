@@ -1,0 +1,10 @@
+[Unit]
+Description=proxy-stack: check that the services answer, every 2 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

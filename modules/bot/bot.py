@@ -6,6 +6,7 @@
   bot.py notify <event> <links.json> [details]
                                            hook: send current links to everyone in the
                                            allowlist (Telegram and e-mail) and tell the owner
+  bot.py owner-note <text>                 one plain-text message to the owner (proxyctl health)
 
 Files (never in the repository):
   /etc/proxy-stack/bot.env      KEY=VALUE, chmod 600: BOT_TOKEN, BOT_OWNER_ID, LLM_API_KEY,
@@ -541,6 +542,23 @@ class Config:
 
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def heartbeat() -> None:
+    """proxyctl health restarts the bot if this file gets old (the bot runs but no longer polls)."""
+    try:
+        (STATE_DIR / "heartbeat").touch()
+    except OSError as e:
+        log(f"heartbeat: {e}")
+
+
+def owner_note(text: str) -> int:
+    """proxyctl health (root): a short plain-text message to the owner."""
+    cfg = Config.load()
+    if not cfg.get("BOT_TOKEN") or not cfg.owner_id:
+        return 1
+    Telegram(cfg.get("BOT_TOKEN")).send(cfg.owner_id, "[health] " + text[:1000], html=False)
+    return 0
 
 
 def journal(event: str, **fields: object) -> None:
@@ -1376,6 +1394,7 @@ class Bot:
                 if offset is not None:
                     params["offset"] = offset
                 res = self.tg.call("getUpdates", params, http_timeout=60)
+                heartbeat()
                 for upd in res.get("result", []):
                     offset = upd["update_id"] + 1
                     try:
@@ -1468,6 +1487,8 @@ def main(argv: list[str]) -> int:
         return 0
     if len(argv) >= 2 and argv[1] == "check-llm":
         return check_llm(Config.load())
+    if len(argv) >= 3 and argv[1] == "owner-note":
+        return owner_note(" ".join(argv[2:]))
     if len(argv) >= 4 and argv[1] == "notify":
         return notify(argv[2], argv[3], " ".join(argv[4:]))
     print(__doc__)
