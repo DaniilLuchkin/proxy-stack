@@ -1,0 +1,13 @@
+# Example for the WATCHING machine (not the proxy server). Copy the repo to
+# /opt/proxy-stack, put the config in /etc/proxy-watch/watch.env (chmod 600).
+[Unit]
+Description=proxy-watch: check the proxy server, restart it through the Oracle API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/proxy-stack/tools/oci-watch --config /etc/proxy-watch/watch.env
+# exit code 1 only means "the server is down"
+SuccessExitStatus=1
+TimeoutStartSec=10min

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Replace the ephemeral public IPv4 of an Oracle Cloud instance.
+# Run it from ANOTHER machine (main server, probe VPS, OCI Cloud Shell, laptop):
+# the instance itself has no internet access while its public IP is replaced.
+#
+#   tools/oci-ip-swap --config oci.env
+#
+# oci.env (keep it chmod 600, never commit it):
+#   OCI_TENANCY_OCID=ocid1.tenancy.oc1..
+#   OCI_USER_OCID=ocid1.user.oc1..
+#   OCI_FINGERPRINT=aa:bb:...
+#   OCI_KEY_FILE=/path/to/oci_api_key.pem
+#   OCI_REGION=eu-frankfurt-1
+#   OCI_INSTANCE_OCID=ocid1.instance.oc1..
+#   OCI_COMPARTMENT_OCID=ocid1.tenancy.oc1..   (compartment of the instance)
+#
+# Needs: bash, curl, openssl, jq. After the swap the server finds its new IP
+# within a minute and updates DNS and its configs (proxy-stack-ipwatch.timer).
+set -euo pipefail
+root="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# shellcheck source=../lib/common.sh
+source "$root/lib/common.sh"
+# shellcheck source=../lib/oci.sh
+source "$root/lib/oci.sh"
+
+config=""
+while (($#)); do
+	case "$1" in
+	--config) config="$2"; shift 2 ;;
+	-h | --help) sed -n '2,22p' "$0"; exit 0 ;;
+	*) die "unknown option: $1" ;;
+	esac
+done
+[[ -n "$config" ]] && kv_load "$config"
+for t in curl openssl jq; do have "$t" || die "$t is required"; done
+: "${OCI_REGION:?set OCI_REGION}" "${OCI_INSTANCE_OCID:?set OCI_INSTANCE_OCID}" "${OCI_COMPARTMENT_OCID:?set OCI_COMPARTMENT_OCID}"
+new="$(oci_swap_ip)"
+info "new public IP: $new"
+printf '%s\n' "$new"

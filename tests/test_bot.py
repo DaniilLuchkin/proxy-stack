@@ -1,0 +1,872 @@
+"""Unit tests for modules/bot/bot.py (no network: Telegram, the LLM API, SMTP and proxyctl are faked).
+
+Run: python3 -m unittest discover -s tests -p 'test_*.py'
+"""
+
+import importlib.util
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+SPEC = importlib.util.spec_from_file_location("bot", ROOT / "modules" / "bot" / "bot.py")
+bot = importlib.util.module_from_spec(SPEC)
+sys.modules["bot"] = bot
+SPEC.loader.exec_module(bot)
+
+OWNER, ALICE, BOB, STRANGER = 1000, 1001, 1002, 9999
+
+
+class FakeTelegram:
+    def __init__(self):
+        self.sent = []
+        self.markups = []
+        self.calls = []
+
+    def send(self, chat_id, text, html=True):
+        self.sent.append((chat_id, text))
+        self.markups.append((chat_id, html))  # html=False: plain text (links)
+
+    def call(self, method, params=None, http_timeout=30):
+        self.calls.append((method, params or {}))
+        if method == "getMe":
+            return {"ok": True, "result": {"username": "test_ps_bot"}}
+        return {"ok": True, "result": True}
+
+    def to(self, chat_id):
+        return [t for c, t in self.sent if c == chat_id]
+
+
+def make_cfg(env=None, allowlist=None):
+    users = bot.parse_allowlist(allowlist if allowlist is not None else
+                                f"{ALICE} alice@example.org Alice\n{BOB} - Bob\n- carol@example.org Carol\n")
+    base = {"BOT_OWNER_ID": str(OWNER), "LLM_API_KEY": "test-key"}
+    cfg = bot.Config({**base, **(env or {})}, users, OWNER)
+    cfg.allowed_ids = {u.telegram_id for u in users if u.telegram_id is not None}
+    return cfg
+
+
+def llm_answer(content):
+    return {"choices": [{"message": {"role": "assistant", "content": content}}]}
+
+
+def msg(uid, text, chat_type="private"):
+    return {"chat": {"id": uid, "type": chat_type}, "from": {"id": uid}, "text": text}
+
+
+LINKS = {"mtproto": "tg://proxy?server=a.example&port=443&secret=ee00",
+         "webproxy": "tg://webproxy?server=www.a.example&secret=0011",
+         "vless": "vless://uuid@v.example:2053?security=reality#vpn"}
+
+
+class TestEnvAndAllowlist(unittest.TestCase):
+    def test_read_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "bot.env"
+            p.write_text("# comment\nBOT_TOKEN='123:abc'\nSMTP_PORT=587\n\nlower=x\nEMPTY=\nBAD LINE\n"
+                         'SMTP_PASSWORD="p a s s"\n')
+            env = bot.read_env(p)
+        self.assertEqual(env["BOT_TOKEN"], "123:abc")
+        self.assertEqual(env["SMTP_PORT"], "587")
+        self.assertEqual(env["SMTP_PASSWORD"], "p a s s")
+        self.assertEqual(env["EMPTY"], "")
+        self.assertNotIn("lower", env)
+        self.assertEqual(bot.read_env(Path("/nonexistent/bot.env")), {})
+
+    def test_parse_allowlist(self):
+        text = ("# id email name\n"
+                "1001 alice@example.org Alice Smith\n"
+                "1002 -   # Telegram only\n"
+                "- carol@example.org\n"
+                "abc bad@example.org Bad id\n"
+                "1003 not-an-email X\n"
+                "- -\n"
+                "\n")
+        with mock.patch.object(bot, "log"):
+            users = bot.parse_allowlist(text)
+        self.assertEqual([(u.telegram_id, u.email, u.name) for u in users], [
+            (1001, "alice@example.org", "Alice Smith"),
+            (1002, None, "1002"),
+            (None, "carol@example.org", "carol@example.org"),
+        ])
+
+    def test_config_load_from_credentials_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "bot.env").write_text(f"BOT_TOKEN=x\nBOT_OWNER_ID={OWNER}\nBOT_LANG=en\n")
+            Path(d, "allowlist").write_text(f"{ALICE} alice@example.org Alice\n")
+            with mock.patch.object(bot, "CRED_DIR", d), mock.patch.object(bot, "ETC", Path("/nonexistent")):
+                cfg = bot.Config.load()
+        self.assertEqual(cfg.owner_id, OWNER)
+        self.assertEqual(cfg.allowed_ids, {ALICE})
+        self.assertEqual(bot.LANG, "en")
+        bot.LANG = "ru"
+
+
+class TestClassifier(unittest.TestCase):
+    def test_valid_actions(self):
+        cfg = make_cfg()
+        for action in bot.ACTIONS:
+            with mock.patch.object(bot, "http_json",
+                                   return_value=llm_answer(json.dumps({"action": action, "reason": "r"}))) as h:
+                self.assertEqual(bot.classify(cfg, "proxy does not connect"), (action, "r"))
+        url, payload, headers = h.call_args.args[:3]
+        self.assertEqual(url, "https://openrouter.ai/api/v1/chat/completions")
+        self.assertEqual(payload["model"], "deepseek/deepseek-v4.1-flash-1214")
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+        self.assertEqual(headers["Authorization"], "Bearer test-key")
+        self.assertEqual(headers["X-Title"], "proxy-stack bot")
+        self.assertNotIn("HTTP-Referer", headers)  # only if LLM_APP_URL is set
+        cfg.env["LLM_APP_URL"] = "https://app.invalid/"
+        with mock.patch.object(bot, "http_json", return_value=llm_answer('{"action":"none"}')) as h:
+            bot.classify(cfg, "x")
+        self.assertEqual(h.call_args.args[2]["HTTP-Referer"], "https://app.invalid/")
+        self.assertIn("proxy does not connect", payload["messages"][1]["content"])
+
+    def test_direct_deepseek_same_code(self):
+        cfg = make_cfg({"LLM_API_KEY": "", "OPENROUTER_API_KEY": "", "LLM_BASE_URL": "https://api.deepseek.com/",
+                        "LLM_MODEL": "deepseek-flash"})
+        cfg.env["LLM_API_KEY"] = "ds-key"
+        with mock.patch.object(bot, "http_json", return_value=llm_answer('{"action":"none"}')) as h:
+            self.assertEqual(bot.classify(cfg, "x")[0], "none")
+        url, payload, headers = h.call_args.args[:3]
+        self.assertEqual(url, "https://api.deepseek.com/chat/completions")
+        self.assertEqual(payload["model"], "deepseek-flash")
+        self.assertEqual(headers, {"Authorization": "Bearer ds-key"})  # no OpenRouter headers elsewhere
+
+    def test_openrouter_key_name(self):
+        cfg = make_cfg({"LLM_API_KEY": "", "OPENROUTER_API_KEY": "or-key"})
+        with mock.patch.object(bot, "http_json", return_value=llm_answer('{"action":"none"}')) as h:
+            bot.classify(cfg, "x")
+        self.assertEqual(h.call_args.args[2]["Authorization"], "Bearer or-key")
+
+    def test_retry_without_response_format(self):
+        import urllib.error
+        err = urllib.error.HTTPError("u", 400, "bad request", {}, None)
+        answers = [err, llm_answer('```json\n{"action": "rotate_domain_vpn", "reason": "r"}\n```')]
+        with mock.patch.object(bot, "http_json", side_effect=answers) as h:
+            self.assertEqual(bot.classify(make_cfg(), "x"), ("rotate_domain_vpn", "r"))
+        self.assertIn("response_format", h.call_args_list[0].args[1])
+        self.assertNotIn("response_format", h.call_args_list[1].args[1])
+
+    def test_auth_error_escalates_without_retry(self):
+        import urllib.error
+        with mock.patch.object(bot, "log"), mock.patch.object(
+                bot, "http_json", side_effect=urllib.error.HTTPError("u", 401, "no", {}, None)) as h:
+            self.assertEqual(bot.classify(make_cfg(), "x")[0], "escalate")
+        self.assertEqual(h.call_count, 1)
+
+    def test_anything_else_escalates(self):
+        cfg = make_cfg()
+        bad = ['{"action": "rotate_ip"}', 'text {"action": "rotate_ip"} text', None, '{"action": "rm -rf /"}', "not json", '["rotate_port_proxy"]',
+               '{"reason": "no action"}', '{"action": null}']
+        with mock.patch.object(bot, "log"):
+            for content in bad:
+                with mock.patch.object(bot, "http_json", return_value=llm_answer(content)):
+                    self.assertEqual(bot.classify(cfg, "x")[0], "escalate", content)
+            for exc in (OSError("down"), KeyError("choices"), ValueError("json")):
+                with mock.patch.object(bot, "http_json", side_effect=exc):
+                    self.assertEqual(bot.classify(cfg, "x")[0], "escalate")
+            with mock.patch.object(bot, "http_json", return_value={"error": "quota"}):
+                self.assertEqual(bot.classify(cfg, "x")[0], "escalate")
+
+    def test_no_key_escalates_without_request(self):
+        cfg = make_cfg({"LLM_API_KEY": ""})
+        with mock.patch.object(bot, "http_json") as h:
+            self.assertEqual(bot.classify(cfg, "x")[0], "escalate")
+        h.assert_not_called()
+
+
+class TestCheckLlm(unittest.TestCase):
+    def run_check(self, listed):
+        body = json.dumps({"data": [{"id": m} for m in listed]}).encode()
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = body
+        out = []
+        with mock.patch("urllib.request.urlopen", return_value=resp) as u, \
+                mock.patch.object(bot, "http_json", return_value=llm_answer('{"action":"rotate_port_vpn"}')), \
+                mock.patch("builtins.print", side_effect=lambda *a: out.append(" ".join(map(str, a)))):
+            rc = bot.check_llm(make_cfg())
+        self.assertEqual(u.call_args.args[0].full_url, "https://openrouter.ai/api/v1/models")
+        return rc, "\n".join(out)
+
+    def test_listed(self):
+        rc, out = self.run_check([bot.DEFAULT_MODEL])
+        self.assertEqual(rc, 0)
+        self.assertIn("model listed: yes", out)
+
+    def test_not_listed(self):
+        rc, out = self.run_check(["deepseek/other"])
+        self.assertIn("model listed: NO", out)
+
+    def test_no_key(self):
+        with mock.patch("builtins.print"):
+            self.assertEqual(bot.check_llm(make_cfg({"LLM_API_KEY": ""})), 1)
+
+
+class BotCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patches = [mock.patch.object(bot, "STATE_DIR", Path(self.tmp.name)),
+                        mock.patch.object(bot, "current_links", return_value=dict(LINKS)),
+                        mock.patch.object(bot, "run_action", return_value=(0, "rotated")),
+                        mock.patch.object(bot, "run_proxyctl", return_value=(0, "all ok")),
+                        mock.patch.object(bot, "send_mail", return_value=True)]
+        self.mocks = [p.start() for p in self.patches]
+        self.run_action = self.mocks[2]
+        self.run_proxyctl = self.mocks[3]
+        self.tg = FakeTelegram()
+        self.bot = bot.Bot(make_cfg(), self.tg)
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def journal(self):
+        p = Path(self.tmp.name) / "journal.jsonl"
+        return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+    def classify_as(self, action):
+        return mock.patch.object(bot, "http_json",
+                                 return_value=llm_answer(json.dumps({"action": action, "reason": "why"})))
+
+    def wait_threads(self):
+        if self.bot.worker:
+            self.bot.worker.join(5)
+
+
+class TestRouting(BotCase):
+    def test_stranger_gets_nothing(self):
+        with mock.patch.object(bot, "http_json") as h:
+            self.bot.handle(msg(STRANGER, "/links"))
+            self.bot.handle(msg(STRANGER, "proxy broken"))
+        self.assertEqual(self.tg.sent, [])
+        h.assert_not_called()
+        self.run_action.assert_not_called()
+        self.assertEqual([r["event"] for r in self.journal()], ["ignored", "ignored"])
+
+    def test_groups_ignored(self):
+        self.bot.handle(msg(ALICE, "/links", chat_type="group"))
+        self.assertEqual(self.tg.sent, [])
+
+    def test_links_commands(self):
+        self.bot.handle(msg(ALICE, "/links"))
+        self.bot.handle(msg(ALICE, "/vpn"))
+        self.bot.handle(msg(ALICE, "/proxy"))
+        self.bot.handle(msg(ALICE, "/web"))
+        all_, vpn, proxy, web = self.tg.to(ALICE)
+        proxy_url = "https://t.me/proxy?server=a.example&port=443&secret=ee00"
+        # /links: short, one line pointing to the how-tos
+        self.assertEqual(all_, f"Прокси\n{proxy_url}\n\nWEB-прокси\n{LINKS['webproxy']}\n\nVPN\n{LINKS['vless']}"
+                               f"\n\n{bot.T('how_to')}")
+        # one link: with its how-to
+        self.assertEqual(vpn, f"VPN\n{LINKS['vless']}\n{bot.T('guide_vless')}")
+        self.assertEqual(proxy, f"Прокси\n{proxy_url}\n{bot.T('guide_mtproto')}")
+        self.assertEqual(web, f"WEB-прокси\n{LINKS['webproxy']}\n{bot.T('guide_webproxy')}")
+        for app in ("v2rayNG", "Hiddify", "Streisand", "V2Box", "буфера"):
+            self.assertIn(app, vpn)
+        # plain text: no parse_mode, so "&" and links stay exactly as they are
+        self.assertEqual([h for c, h in self.tg.markups if c == ALICE], [False] * 4)
+        for t in (all_, vpn, proxy, web):
+            self.assertNotRegex(t, r"<[a-z/]|&amp;")
+
+    def test_start_sends_three_messages(self):
+        self.bot.handle(msg(ALICE, "/start"))
+        intro, links, cmds = self.tg.to(ALICE)
+        self.assertIn("Alice", intro)
+        self.assertIn(bot.T("intro"), intro)
+        self.assertIn(f"VPN\n{LINKS['vless']}\n{bot.T('guide_vless')}", links)
+        self.assertIn("https://t.me/proxy?server=a.example&port=443&secret=ee00\n" + bot.T("guide_mtproto"), links)
+        self.assertIn(bot.T("guide_webproxy"), links)
+        self.assertEqual(cmds, bot.T("user_help"))
+        self.assertNotIn("/admin", cmds)
+        self.assertEqual([h for c, h in self.tg.markups if c == ALICE], [False, False, True])  # links: plain text
+        self.assertNotRegex(links, r"<[a-z/]|&amp;")
+
+    def test_help_is_commands(self):
+        self.bot.handle(msg(ALICE, "/help"))
+        self.assertEqual(self.tg.to(ALICE)[-1], bot.T("user_help"))
+
+    def test_english_guides(self):
+        bot.LANG = "en"
+        try:
+            text = bot.format_links(LINKS, guide=True)
+        finally:
+            bot.LANG = "ru"
+        self.assertIn("Proxy\nhttps://t.me/proxy?", text)
+        self.assertIn("import from clipboard", text)
+
+    def test_unexpected_mtproto_form_stays_as_is(self):
+        self.assertEqual(bot.format_links({"mtproto": "https://example.org/odd"}), "Прокси\nhttps://example.org/odd")
+
+    def test_complaint_rotation(self):
+        with self.classify_as("rotate_port_vpn"):
+            self.bot.handle(msg(ALICE, "VPN не подключается"))
+        self.wait_threads()
+        self.run_action.assert_called_once_with("rotate_port_vpn")
+        self.assertTrue(any("rotate_port_vpn" in t for t in self.tg.to(OWNER)))
+        self.assertTrue(any("Готово" in t for t in self.tg.to(ALICE)))
+        events = [r["event"] for r in self.journal()]
+        self.assertIn("complaint", events)
+        self.assertIn("rotation", events)
+
+    def test_complaint_need_ip_and_escalate(self):
+        for action in ("need_ip", "escalate"):
+            self.tg.sent.clear()
+            with self.classify_as(action):
+                self.bot.handle(msg(BOB, "ничего не работает, дай доступ к серверу"))
+            self.assertEqual(len(self.tg.to(OWNER)), 1)
+            self.assertEqual(len(self.tg.to(BOB)), 1)
+        self.run_action.assert_not_called()
+
+    def test_complaint_none_sends_links(self):
+        with self.classify_as("none"):
+            self.bot.handle(msg(BOB, "/broken уже всё работает, спасибо"))
+        self.assertIn("vless://", self.tg.to(BOB)[0])
+        self.run_action.assert_not_called()
+
+    def test_broken_without_text(self):
+        with mock.patch.object(bot, "http_json") as h:
+            self.bot.handle(msg(BOB, "/broken"))
+        h.assert_not_called()
+        self.assertEqual(len(self.tg.to(BOB)), 1)
+
+    def test_complaint_rate_limit(self):
+        self.bot.cfg.env["COMPLAINTS_PER_HOUR"] = "2"
+        with self.classify_as("escalate") as h:
+            for _ in range(4):
+                self.bot.handle(msg(BOB, "broken"))
+        self.assertEqual(h.call_count, 2)
+        self.assertEqual(self.tg.to(BOB)[-1], bot.T("too_many"))
+
+    def test_user_cannot_run_owner_commands(self):
+        with self.classify_as("escalate"):
+            self.bot.handle(msg(ALICE, "/rotate port proxy"))
+            self.bot.handle(msg(ALICE, "/status"))
+            self.bot.handle(msg(ALICE, "/broadcast"))
+        self.run_action.assert_not_called()
+        self.run_proxyctl.assert_not_called()
+
+    def test_owner_commands(self):
+        self.bot.handle(msg(OWNER, "/status"))
+        self.run_proxyctl.assert_called_once_with(["status"], timeout=60)
+        self.bot.handle(msg(OWNER, "/rotate ip proxy"))
+        self.bot.handle(msg(OWNER, "/rotate domain proxy"))
+        self.wait_threads()
+        self.run_action.assert_called_once_with("rotate_domain_proxy")
+        self.tg.sent.clear()
+        self.bot.handle(msg(OWNER, "/broadcast"))
+        # Alice and Bob by Telegram, Alice and Carol by mail.
+        self.assertEqual(len(self.tg.to(ALICE)), 1)
+        self.assertEqual(len(self.tg.to(BOB)), 1)
+        self.assertIn("4", self.tg.to(OWNER)[-1])
+
+    def test_run_action_refuses_unknown(self):
+        self.patches[2].stop()
+        try:
+            with mock.patch.object(bot, "run_cmd") as rc:
+                self.assertEqual(bot.run_action("rotate_ip")[0], 2)
+                self.assertEqual(bot.run_action("none")[0], 2)
+                rc.assert_not_called()
+                rc.return_value = (0, "")
+                bot.run_action("rotate_port_proxy")
+                rc.assert_called_once_with(["systemctl", "start", "proxy-stack-action@rotate_port_proxy.service"],
+                                           timeout=1800)
+        finally:
+            self.patches[2].start()
+
+
+class TestUserDB(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "users.json"
+        self.db = bot.UserDB(self.path)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_invite_lifecycle(self):
+        t0 = 1_800_000_000
+        code = self.db.create_invite("Alice", 72, now=t0)
+        self.assertRegex(code, r"^[A-Za-z0-9_-]{24}$")
+        raw = self.path.read_text()
+        self.assertNotIn(code, raw)  # only the hash is stored
+        self.assertIn(bot.code_hash(code), raw)
+        self.assertEqual(oct(self.path.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(len(self.db.active_invites(t0)), 1)
+        self.assertEqual(self.db.redeem(code, ALICE, now=t0 + 60)[0], "ok")
+        self.assertEqual(self.db.redeem(code, BOB, now=t0 + 120)[0], "used")
+        self.assertEqual([(u.telegram_id, u.name, u.source) for u in self.db.users()], [(ALICE, "Alice", "invite")])
+        self.assertEqual(self.db.active_invites(t0 + 120), [])
+        # persisted
+        self.assertEqual([u.telegram_id for u in bot.UserDB(self.path).users()], [ALICE])
+
+    def test_expired_unknown_cancelled(self):
+        t0 = 1_800_000_000
+        code = self.db.create_invite("Bob", 1, now=t0)
+        self.assertEqual(self.db.redeem(code, BOB, now=t0 + 3601)[0], "expired")
+        self.assertEqual(self.db.redeem("x" * 24, BOB, now=t0)[0], "unknown")
+        self.assertEqual(self.db.redeem("bad code!", BOB, now=t0)[0], "unknown")
+        code2 = self.db.create_invite("Carol", 72)
+        short = bot.code_hash(code2)[:8]
+        self.assertEqual(self.db.cancel_invite(short)["name"], "Carol")
+        self.assertIsNone(self.db.cancel_invite(short))
+        self.assertEqual(self.db.redeem(code2, BOB)[0], "cancelled")
+        code3 = self.db.create_invite("Dan", 72)
+        self.assertEqual(self.db.cancel_invite(code3)["name"], "Dan")  # by the code itself
+        self.assertEqual(self.db.users(), [])
+
+    def test_codes_are_unique(self):
+        self.assertEqual(len({self.db.create_invite("x", 1) for _ in range(50)}), 50)
+
+    def test_email_and_remove(self):
+        code = self.db.create_invite("Alice", 72)
+        self.db.redeem(code, ALICE)
+        self.assertTrue(self.db.awaiting_email(ALICE))
+        self.db.set_email(ALICE, "a@example.org")
+        self.assertFalse(self.db.awaiting_email(ALICE))
+        self.assertEqual(self.db.users()[0].email, "a@example.org")
+        self.assertTrue(self.db.remove_user(ALICE))
+        self.assertFalse(self.db.remove_user(ALICE))
+
+    def test_broken_file_is_not_overwritten(self):
+        self.path.write_text("{not json")
+        with mock.patch.object(bot, "log"):
+            db = bot.UserDB(self.path)
+        self.assertEqual(db.users(), [])
+        with self.assertRaises(OSError):
+            db.create_invite("x", 1)
+        self.assertEqual(self.path.read_text(), "{not json")
+
+    def test_merge_with_allowlist(self):
+        code = self.db.create_invite("Alice (invited)", 72)
+        self.db.redeem(code, ALICE)
+        self.db.set_email(ALICE, "alice2@example.org")
+        code = self.db.create_invite("Dan", 72)
+        self.db.redeem(code, 1004)
+        cfg = make_cfg(allowlist=f"{ALICE} - Alice\n{BOB} bob@example.org Bob\n")
+        cfg.db = self.db
+        users = {u.telegram_id: u for u in cfg.all_users()}
+        self.assertEqual(sorted(users), [ALICE, BOB, 1004])
+        self.assertEqual((users[ALICE].name, users[ALICE].email, users[ALICE].source),
+                         ("Alice", "alice2@example.org", "file"))
+        self.assertIsNone(cfg.users[0].email)  # the file entry itself is not changed
+
+
+class TestInvites(BotCase):
+    def setUp(self):
+        super().setUp()
+        self.bot.cfg = make_cfg(allowlist="")
+        self.bot.cfg.db = bot.UserDB(Path(self.tmp.name) / "users.json")
+        self.tg.call = mock.Mock(return_value={"ok": True, "result": {"username": "test_ps_bot"}})
+
+    def invite(self, name="Alice"):
+        self.bot.handle(msg(OWNER, f"/invite {name}"))
+        text = self.tg.to(OWNER)[-1]
+        link = re.search(r"https://t\.me/test_ps_bot\?start=([A-Za-z0-9_-]+)", text)
+        self.assertIsNotNone(link, text)
+        return link.group(1)
+
+    def stranger(self, uid, text, **sender):
+        m = msg(uid, text)
+        m["from"].update(sender)
+        self.bot.handle(m)
+
+    def test_invite_join_links_email(self):
+        code = self.invite("Alice")
+        self.tg.call.assert_called_with("getMe")
+        self.stranger(ALICE, f"/start {code}", first_name="A", username="alice_tg")
+        welcome, links, ask = self.tg.to(ALICE)
+        self.assertIn("Alice", welcome)
+        self.assertIn(bot.T("intro"), welcome)
+        self.assertIn("vless://", links)
+        self.assertIn(bot.T("guide_vless"), links)
+        self.assertIn("/links", ask)  # the commands
+        self.assertIn("/skip", ask)
+        self.assertIn(str(ALICE), self.tg.to(OWNER)[-1])
+        self.assertIn("@alice_tg", self.tg.to(OWNER)[-1])
+        # the reply with an address is saved, not sent to the classifier
+        with mock.patch.object(bot, "http_json") as h:
+            self.bot.handle(msg(ALICE, "alice@example.org"))
+        h.assert_not_called()
+        self.assertEqual(self.bot.user_by_id(ALICE).email, "alice@example.org")
+        self.bot.handle(msg(ALICE, "/email -"))
+        self.assertIsNone(self.bot.user_by_id(ALICE).email)
+        self.bot.handle(msg(ALICE, "/email not-an-address"))
+        self.assertEqual(self.tg.to(ALICE)[-1], bot.T("email_bad"))
+        self.bot.handle(msg(ALICE, "/links"))
+        self.assertIn("tg://webproxy", self.tg.to(ALICE)[-1])
+        self.assertFalse(self.tg.markups[-1][1])
+        self.assertIn(mock.call("setMyCommands", {"commands": self.bot.commands(bot.USER_MENU),
+                                                  "scope": {"type": "chat", "chat_id": ALICE}}),
+                      self.tg.call.call_args_list)
+
+    def test_skip_then_normal_message_is_a_complaint(self):
+        code = self.invite()
+        self.stranger(ALICE, f"/start {code}")
+        self.bot.handle(msg(ALICE, "/skip"))
+        with self.classify_as("escalate") as h:
+            self.bot.handle(msg(ALICE, "vpn does not work"))
+        h.assert_called_once()
+
+    def test_reuse_expired_unknown(self):
+        code = self.invite("Alice")
+        self.stranger(ALICE, f"/start {code}")
+        self.tg.sent.clear()
+        self.stranger(BOB, f"/start {code}")  # someone else with the same link
+        self.assertEqual(self.tg.to(BOB), [bot.T("invite_bad")])
+        self.assertIn("used", self.tg.to(OWNER)[-1])
+        self.assertIsNone(self.bot.user_by_id(BOB))
+        self.bot.cfg.env["INVITE_TTL_HOURS"] = "0"
+        code2 = self.invite("Carol")
+        self.stranger(BOB, f"/start {code2}")
+        self.assertIn("expired", self.tg.to(OWNER)[-1])
+        self.stranger(BOB, "/start " + "A" * 24)
+        self.assertIn("unknown", self.tg.to(OWNER)[-1])
+        self.assertEqual(self.tg.to(BOB), [bot.T("invite_bad")] * 3)
+
+    def test_strangers_learn_nothing(self):
+        for text in ("/start", "hello", "/links", "/users", "/invite me", "/email a@example.org"):
+            self.stranger(STRANGER, text)
+        self.assertEqual(self.tg.sent, [])
+
+    def test_attempt_limit(self):
+        self.bot.cfg.env["INVITE_ATTEMPTS_PER_HOUR"] = "3"
+        for i in range(6):
+            self.stranger(STRANGER, f"/start {'B' * 23}{i}")
+        self.assertEqual(len(self.tg.to(STRANGER)), 3)
+        self.assertEqual(len(self.tg.to(OWNER)), 3)
+        # a valid code after the limit is not even looked at
+        code = self.invite()
+        self.stranger(STRANGER, f"/start {code}")
+        self.assertIsNone(self.bot.user_by_id(STRANGER))
+        self.assertEqual(len(self.tg.to(STRANGER)), 3)
+        # the total limit covers many different ids
+        for uid in range(5000, 5030):
+            self.stranger(uid, f"/start {'C' * 24}")
+        self.assertLessEqual(len(self.bot.attempts_all), 18)
+
+    def test_owner_lists_revoke_uninvite(self):
+        code = self.invite("Alice")
+        self.stranger(ALICE, f"/start {code}")
+        self.invite("Bob")
+        self.bot.handle(msg(OWNER, "/invites"))
+        open_list = self.tg.to(OWNER)[-1]
+        self.assertIn("Bob", open_list)
+        self.assertNotIn("Alice", open_list)
+        self.assertNotIn(code, open_list)
+        short = re.search(r"<code>([0-9a-f]{8})</code>", open_list).group(1)
+        self.bot.handle(msg(OWNER, "/users"))
+        self.assertIn(f"Alice — <code>{ALICE}</code>", self.tg.to(OWNER)[-1])
+        self.bot.handle(msg(OWNER, f"/uninvite {short}"))
+        self.assertIn("Cancelled: Bob", self.tg.to(OWNER)[-1])
+        self.bot.handle(msg(OWNER, "/invites"))
+        self.assertEqual(self.tg.to(OWNER)[-1], "No open invitations.")
+        self.bot.handle(msg(OWNER, "/revoke alice"))
+        self.assertIn("Removed: Alice", self.tg.to(OWNER)[-1])
+        self.tg.sent.clear()
+        self.bot.handle(msg(ALICE, "/links"))
+        self.assertEqual(self.tg.sent, [])
+
+    def test_revoke_allowlist_user_explains(self):
+        self.bot.cfg = make_cfg()
+        self.bot.cfg.db = bot.UserDB(Path(self.tmp.name) / "users.json")
+        self.bot.handle(msg(OWNER, f"/revoke {BOB}"))
+        self.assertIn("/etc/proxy-stack/allowlist", self.tg.to(OWNER)[-1])
+        self.assertIsNotNone(self.bot.user_by_id(BOB))
+
+    def test_users_cannot_invite(self):
+        self.bot.cfg = make_cfg()
+        self.bot.cfg.db = bot.UserDB(Path(self.tmp.name) / "users.json")
+        with self.classify_as("escalate"):
+            self.bot.handle(msg(ALICE, "/invite Mallory"))
+            self.bot.handle(msg(ALICE, "/users"))
+        self.assertEqual(self.bot.cfg.db.active_invites(), [])
+        self.assertFalse(any(str(BOB) in t for t in self.tg.to(ALICE)))
+
+
+class TestPollingLoop(unittest.TestCase):
+    """Bot.run() with the real Telegram class; only the HTTP layer (http_json) is faked."""
+
+    def test_get_updates_loop(self):
+        tg = bot.Telegram("123:abc")
+        b = bot.Bot(make_cfg(), tg)
+        calls = []
+        updates = [
+            {"ok": True, "result": [{"update_id": 10, "message": msg(ALICE, "/help")},
+                                    {"update_id": 11, "message": msg(STRANGER, "/links")}]},
+            OSError("network down"),
+            {"ok": True, "result": [{"update_id": 12, "message": msg(BOB, "/help")}]},
+        ]
+
+        def fake_http(url, payload=None, headers=None, timeout=30):
+            calls.append((url.rsplit("/", 1)[1], dict(payload or {}), timeout))
+            if url.endswith("/getUpdates"):
+                if not updates:
+                    b.stop.set()
+                    return {"ok": True, "result": []}
+                r = updates.pop(0)
+                if isinstance(r, Exception):
+                    raise r
+                return r
+            return {"ok": True, "result": {}}
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(bot, "STATE_DIR", Path(d)), \
+                mock.patch.object(bot, "http_json", side_effect=fake_http), mock.patch.object(bot, "log"), \
+                mock.patch.object(b.stop, "wait", return_value=False):
+            b.run()
+
+        polls = [c for c in calls if c[0] == "getUpdates"]
+        self.assertEqual(len(polls), 4)
+        # Telegram's long-poll timeout and the HTTP timeout are separate
+        self.assertEqual(polls[0][1], {"timeout": 50, "allowed_updates": ["message"]})
+        self.assertEqual(polls[0][2], 60)
+        self.assertEqual(polls[1][1]["offset"], 12)
+        self.assertEqual(polls[2][1]["offset"], 12)  # retried after the network error
+        self.assertEqual(polls[3][1]["offset"], 13)
+        sends = [c[1] for c in calls if c[0] == "sendMessage"]
+        self.assertEqual([m["chat_id"] for m in sends], [ALICE, BOB])  # the stranger got nothing
+        self.assertTrue(all(c[2] == 30 for c in calls if c[0] == "sendMessage"))
+
+    def test_unexpected_error_does_not_spin(self):
+        b = bot.Bot(make_cfg(), bot.Telegram("x"))
+        waits = []
+
+        def boom(*a, **k):
+            if len(waits) >= 2:
+                b.stop.set()
+            raise TypeError("bug")
+
+        with mock.patch.object(bot, "http_json", side_effect=boom), mock.patch.object(bot, "log"), \
+                mock.patch.object(b.stop, "wait", side_effect=lambda t: waits.append(t)):
+            b.run()
+        self.assertEqual(waits[:2], [30, 30])
+
+    def test_get_me(self):
+        b = bot.Bot(make_cfg(), bot.Telegram("x"))
+        with mock.patch.object(bot, "http_json", return_value={"ok": True, "result": {"username": "ps_bot"}}) as h:
+            self.assertEqual(b.bot_username(), "ps_bot")
+            self.assertEqual(b.bot_username(), "ps_bot")
+        h.assert_called_once()
+        self.assertTrue(h.call_args.args[0].endswith("/getMe"))
+
+
+class TestOwnerAsParticipant(BotCase):
+    def setUp(self):
+        super().setUp()
+        self.bot.cfg.db = bot.UserDB(Path(self.tmp.name) / "users.json")
+
+    def test_owner_link_commands(self):
+        for c in ("/links", "/proxy", "/web", "/vpn"):
+            self.bot.handle(msg(OWNER, c))
+        links, proxy, web, vpn = self.tg.to(OWNER)
+        self.assertEqual(proxy, "Прокси\nhttps://t.me/proxy?server=a.example&port=443&secret=ee00\n"
+                         + bot.T("guide_mtproto"))  # not the owner's list
+        self.assertIn("tg://webproxy", web)
+        self.assertIn("vless://", vpn)
+
+    def test_owner_start(self):
+        self.bot.handle(msg(OWNER, "/start"))
+        intro, links, cmds = self.tg.to(OWNER)
+        self.assertIn(bot.T("intro"), intro)
+        self.assertIn(bot.T("guide_vless"), links)
+        self.assertIn("/links", cmds)
+        self.assertIn("/admin", cmds)
+
+    def test_owner_help_admin(self):
+        self.bot.handle(msg(OWNER, "/help"))
+        self.assertIn("/links", self.tg.to(OWNER)[-1])
+        self.assertIn("/rotate", self.tg.to(OWNER)[-1])
+        self.assertIn(("setMyCommands", {"commands": self.bot.commands(bot.USER_MENU + bot.OWNER_MENU),
+                                         "scope": {"type": "chat", "chat_id": OWNER}}), self.tg.calls)
+        self.bot.handle(msg(OWNER, "/admin"))
+        self.assertEqual(self.tg.to(OWNER)[-1], bot.T("owner_help"))
+        self.bot.handle(msg(ALICE, "/help"))
+        self.assertNotIn("/rotate", self.tg.to(ALICE)[-1])
+
+    def test_owner_free_text_is_not_a_complaint(self):
+        with mock.patch.object(bot, "http_json") as h:
+            self.bot.handle(msg(OWNER, "vpn does not work"))
+        h.assert_not_called()
+        self.assertEqual(self.tg.to(OWNER)[-1], bot.T("owner_text"))
+        with self.classify_as("rotate_port_vpn") as h:
+            self.bot.handle(msg(OWNER, "/broken vpn does not work"))
+        self.wait_threads()
+        h.assert_called_once()
+        self.run_action.assert_called_once_with("rotate_port_vpn")
+        self.assertFalse(any(t == bot.T("rotating") for t in self.tg.to(OWNER)))  # no duplicate user reply
+
+    def test_owner_email_and_broadcasts(self):
+        self.bot.handle(msg(OWNER, "/email"))
+        self.bot.handle(msg(OWNER, "owner@example.org"))  # awaited address, not "not a command"
+        self.assertEqual(self.bot.user_by_id(OWNER).email, "owner@example.org")
+        self.assertEqual(self.bot.user_by_id(OWNER).source, "owner")
+        mails = []
+        with mock.patch.object(bot, "send_mail", side_effect=lambda c, to, s, b: mails.append(to) or True):
+            self.tg.sent.clear()
+            bot.broadcast(self.bot.cfg, self.tg, "t", dict(LINKS))
+        self.assertIn(OWNER, [c for c, _ in self.tg.sent])
+        self.assertIn("owner@example.org", mails)
+
+    def test_owner_not_revocable_and_listed(self):
+        self.bot.handle(msg(OWNER, "/start"))
+        self.bot.handle(msg(OWNER, "/users"))
+        self.assertIn(f"<code>{OWNER}</code> — - — owner", self.tg.to(OWNER)[-1])
+        self.bot.handle(msg(OWNER, f"/revoke {OWNER}"))
+        self.assertIn("That is you", self.tg.to(OWNER)[-1])
+        self.assertIsNotNone(self.bot.user_by_id(OWNER))
+
+    def test_startup_menu(self):
+        self.bot.setup_commands()
+        self.assertEqual(self.tg.calls[0], ("deleteMyCommands", {}))  # default scope: nothing
+        scoped = {p["scope"]["chat_id"]: [c["command"] for c in p["commands"]]
+                  for m, p in self.tg.calls if m == "setMyCommands"}
+        self.assertEqual(scoped[ALICE], list(bot.USER_MENU))
+        self.assertEqual(scoped[OWNER], list(bot.USER_MENU + bot.OWNER_MENU))
+        self.assertNotIn(STRANGER, scoped)
+        for names in scoped.values():
+            self.assertTrue(all(re.fullmatch(r"[a-z0-9_]{1,32}", n) for n in names))
+
+    def test_revoke_drops_menu(self):
+        code = self.bot.cfg.db.create_invite("Dan", 72)
+        self.bot.cfg.db.redeem(code, 1004)
+        self.bot.handle(msg(OWNER, "/revoke 1004"))
+        self.assertIn(("deleteMyCommands", {"scope": {"type": "chat", "chat_id": 1004}}), self.tg.calls)
+
+
+class TestSendParams(unittest.TestCase):
+    def capture(self, **kw):
+        sent = []
+        with mock.patch.object(bot, "http_json", side_effect=lambda u, p=None, h=None, timeout=30: sent.append(p) or {}):
+            bot.Telegram("x").send(1, "Прокси\nhttps://t.me/proxy?server=a&port=1&secret=b", **kw)
+        return sent[0]
+
+    def test_plain_links_message(self):
+        p = self.capture(html=False)
+        self.assertNotIn("parse_mode", p)
+        self.assertNotIn("reply_markup", p)
+        self.assertEqual(p["link_preview_options"], {"is_disabled": True})
+        self.assertIn("&port=1&secret=b", p["text"])
+
+    def test_html_message_also_without_preview(self):
+        p = self.capture()
+        self.assertEqual(p["parse_mode"], "HTML")
+        self.assertEqual(p["link_preview_options"], {"is_disabled": True})
+        self.assertNotIn("disable_web_page_preview", p)
+
+class TestNotifyHook(unittest.TestCase):
+    """The hook /etc/proxy-stack/hooks.d/50-notify runs: bot.py notify <event> <links.json> <details>."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        (d / "etc").mkdir()
+        (d / "etc" / "bot.env").write_text(f"BOT_TOKEN=123:abc\nBOT_OWNER_ID={OWNER}\n"
+                                           "SMTP_HOST=smtp.example.org\nSMTP_USER=u@example.org\n")
+        (d / "etc" / "allowlist").write_text(f"{ALICE} alice@example.org Alice\n{BOB} - Bob\n"
+                                             "- carol@example.org Carol\n")
+        self.links = d / "links.json"
+        self.links.write_text(json.dumps(LINKS))
+        self.patches = [mock.patch.object(bot, "ETC", d / "etc"), mock.patch.object(bot, "CRED_DIR", None),
+                        mock.patch.object(bot, "STATE_DIR", d / "state"),
+                        mock.patch.object(bot, "DB_PATH", d / "users.json")]
+        for p in self.patches:
+            p.start()
+        self.calls = []
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+        bot.LANG = "ru"
+
+    def fake_http(self, url, payload=None, headers=None, timeout=30):
+        self.calls.append((url, payload))
+        return {"ok": True}
+
+    def run_notify(self, event, extra_env=""):
+        if extra_env:
+            p = bot.ETC / "bot.env"
+            p.write_text(p.read_text() + extra_env)
+        mails = []
+        with mock.patch.object(bot, "http_json", side_effect=self.fake_http), \
+                mock.patch.object(bot, "send_mail", side_effect=lambda cfg, to, s, b: mails.append((to, s, b)) or True):
+            rc = bot.main(["bot.py", "notify", event, str(self.links), "project=vpn", "from=2053", "to=8443"])
+        return rc, mails
+
+    def test_rotation_reaches_everyone(self):
+        rc, mails = self.run_notify("rotate-port")
+        self.assertEqual(rc, 0)
+        chats = [p["chat_id"] for _, p in self.calls]
+        self.assertEqual(chats, [OWNER, ALICE, BOB])
+        self.assertTrue(all(u.startswith("https://api.telegram.org/bot123:abc/sendMessage") for u, _ in self.calls))
+        self.assertIn("project=vpn from=2053 to=8443", self.calls[0][1]["text"])
+        self.assertIn("vless://", self.calls[1][1]["text"])
+        self.assertNotIn("parse_mode", self.calls[1][1])  # links: plain text
+        self.assertNotIn("reply_markup", self.calls[1][1])
+        self.assertTrue(self.calls[1][1]["text"].startswith("Сменился порт — новые ссылки\n\nПрокси\nhttps://t.me/proxy?"))
+        self.assertTrue(self.calls[1][1]["text"].endswith(bot.T("how_to")))
+        self.assertIn("https://t.me/proxy?server=a.example", mails[0][2])  # clickable in mail
+        self.assertEqual(sorted(m[0] for m in mails), ["alice@example.org", "carol@example.org"])
+        self.assertIn(LINKS["vless"], mails[0][2])
+        rec = json.loads((bot.STATE_DIR / "journal.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((rec["event"], rec["proxy_event"], rec["recipients"]), ("notify", "rotate-port", 4))
+
+    def test_invited_users_and_no_allowlist(self):
+        db = bot.UserDB(bot.DB_PATH)
+        db.redeem(db.create_invite("Dan", 72), 1004)
+        db.set_email(1004, "dan@example.org")
+        (bot.ETC / "allowlist").unlink()
+        rc, mails = self.run_notify("rotate-domain")
+        self.assertEqual(rc, 0)
+        self.assertEqual([p["chat_id"] for _, p in self.calls], [OWNER, 1004])
+        self.assertEqual([m[0] for m in mails], ["dan@example.org"])
+
+    def test_ip_change_can_skip_users(self):
+        rc, mails = self.run_notify("ip-changed", "NOTIFY_USERS_ON_IP_CHANGE=no\n")
+        self.assertEqual(rc, 0)
+        self.assertEqual([p["chat_id"] for _, p in self.calls], [OWNER])
+        self.assertEqual(mails, [])
+
+    def test_english(self):
+        self.run_notify("rotate-domain", "BOT_LANG=en\n")
+        self.assertIn("The address has changed", self.calls[1][1]["text"])
+
+    def test_missing_links_file(self):
+        self.links.unlink()
+        with mock.patch.object(bot, "log"):
+            rc, mails = self.run_notify("rotate-port")
+        self.assertEqual(rc, 0)
+        self.assertIn(bot.T("no_links"), self.calls[1][1]["text"])
+
+
+class TestMail(unittest.TestCase):
+    def test_ssl_and_starttls(self):
+        cfg = make_cfg({"SMTP_HOST": "smtp.example.org", "SMTP_USER": "u@example.org", "SMTP_PASSWORD": "pw"})
+        with mock.patch("smtplib.SMTP_SSL") as s:
+            self.assertTrue(bot.send_mail(cfg, "a@example.org", "subj", "body"))
+        s.assert_called_once()
+        self.assertEqual(s.call_args.args[:2], ("smtp.example.org", 465))
+        server = s.return_value
+        server.login.assert_called_once_with("u@example.org", "pw")
+        sent = server.send_message.call_args.args[0]
+        self.assertEqual((sent["From"], sent["To"], sent["Subject"]), ("u@example.org", "a@example.org", "subj"))
+
+        cfg.env["SMTP_PORT"] = "587"
+        with mock.patch("smtplib.SMTP") as s:
+            self.assertTrue(bot.send_mail(cfg, "a@example.org", "subj", "body"))
+        s.return_value.starttls.assert_called_once()
+
+    def test_no_smtp_configured(self):
+        with mock.patch("smtplib.SMTP_SSL") as s:
+            self.assertFalse(bot.send_mail(make_cfg(), "a@example.org", "s", "b"))
+        s.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

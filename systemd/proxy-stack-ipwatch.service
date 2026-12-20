@@ -1,0 +1,10 @@
+[Unit]
+Description=proxy-stack: follow a changed public IP (DNS, MTProxy --nat-info, configs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/proxyctl ip-sync --quiet
+# DNS wait (up to 10 min) and post-change check retries (up to 3 min).
+TimeoutStartSec=20min

@@ -1,0 +1,30 @@
+[Unit]
+Description=proxy-stack Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=psbot
+Group=psbot
+# Secrets stay root-only (chmod 600); systemd hands the bot a private copy.
+LoadCredential=bot.env:/etc/proxy-stack/bot.env
+LoadCredential=allowlist:/etc/proxy-stack/allowlist
+StateDirectory=proxy-stack-bot
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 /opt/proxy-stack/modules/bot/bot.py run
+Restart=always
+RestartSec=10s
+MemoryMax=80M
+# No NoNewPrivileges: the bot runs its few allowed proxyctl commands through sudo.
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

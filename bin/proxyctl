@@ -1,0 +1,376 @@
+#!/usr/bin/env bash
+# proxyctl — install and operate the proxy-stack (Telegram proxy + VPN).
+set -euo pipefail
+umask 022
+
+PS_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+export PS_ROOT
+
+# shellcheck source=../lib/common.sh
+source "$PS_ROOT/lib/common.sh"
+# shellcheck source=../lib/versions.sh
+source "$PS_ROOT/lib/versions.sh"
+# shellcheck source=../lib/system.sh
+source "$PS_ROOT/lib/system.sh"
+# shellcheck source=../lib/frontend.sh
+source "$PS_ROOT/lib/frontend.sh"
+# shellcheck source=../lib/dns.sh
+source "$PS_ROOT/lib/dns.sh"
+# shellcheck source=../lib/oci.sh
+source "$PS_ROOT/lib/oci.sh"
+# shellcheck source=../modules/proxy/mtg.sh
+source "$PS_ROOT/modules/proxy/mtg.sh"
+# shellcheck source=../modules/proxy/webproxy.sh
+source "$PS_ROOT/modules/proxy/webproxy.sh"
+# shellcheck source=../modules/vpn/xray.sh
+source "$PS_ROOT/modules/vpn/xray.sh"
+# shellcheck source=../lib/rotate.sh
+source "$PS_ROOT/lib/rotate.sh"
+# shellcheck source=../lib/vpnip.sh
+source "$PS_ROOT/lib/vpnip.sh"
+# shellcheck source=../modules/bot/bot.sh
+source "$PS_ROOT/modules/bot/bot.sh"
+
+usage() {
+	cat <<-'EOF'
+		Usage: proxyctl <command> [options]
+
+		Setup
+		  install [options]          install or update everything (idempotent)
+		      --components LIST      mtg,webproxy,vpn  (also: proxy = mtg,webproxy; all)
+		      --domains "D1 D2 ..."  domain pool (each project uses one, the rest are spares)
+		      --dns PROVIDER         manual | duckdns | cloudflare
+		      --dns-token-file FILE  read the DuckDNS / Cloudflare token from FILE
+		      --email ADDR           ACME contact (optional)
+		      --port-pool "P1 P2"    ports for port rotation (default: 443 2053 2083 2087 2096 8443)
+		      --swap-mb N            swap size; 0 = none (default: 2048 if RAM < 2 GB)
+		      --yes                  do not ask questions; fail if something is missing
+		  apply                      regenerate all configs and restart services
+		  uninstall [--purge]        remove services (--purge also config, state, certificates)
+
+		Operation
+		  links [--json]             print current links
+		  status                     show settings, services and the event log tail
+		  check                      certificates and end-to-end checks
+		  rotate port   proxy|vpn    move to the next port of PORT_POOL
+		  rotate domain proxy|vpn    move to the next unused domain of the pool
+		  rotate ip                  how to replace the public IP (Oracle)
+		  ip-sync [--quiet]          follow a changed public IP: DNS, --nat-info, configs
+		  vpn-ip enable PRIVATE_IP   give the VPN its own public IP (secondary private IP
+		                             created in Oracle by tools/oci-vpn-ip)
+		  vpn-ip disable             VPN back on the main IP
+
+		Optional: Telegram bot and e-mail notifications (needs bot.env and allowlist)
+		  bot install | remove       install or remove the bot and the notification hook
+		  bot broadcast              send the current links to everyone now (test)
+		  bot check                  check the LLM settings with one test complaint
+		  domains [add D...|list]    show or extend the domain pool
+
+		Rotations accept --force to skip the minimum interval (ROTATE_MIN_INTERVAL).
+	EOF
+}
+
+# --- install ---------------------------------------------------------------------
+
+set_components() {
+	local c ENABLE_MTG_=no ENABLE_WEBPROXY_=no ENABLE_VPN_=no
+	for c in ${1//,/ }; do
+		case "$c" in
+		mtg) ENABLE_MTG_=yes ;;
+		webproxy | web) ENABLE_WEBPROXY_=yes ;;
+		proxy) ENABLE_MTG_=yes ENABLE_WEBPROXY_=yes ;;
+		vpn) ENABLE_VPN_=yes ;;
+		all) ENABLE_MTG_=yes ENABLE_WEBPROXY_=yes ENABLE_VPN_=yes ;;
+		*) die "unknown component: $c" ;;
+		esac
+	done
+	if is_true "$ENABLE_WEBPROXY_" && ! webproxy_supported; then
+		warn "WEB proxy skipped: it needs an x86_64 server"
+		ENABLE_WEBPROXY_=no
+	fi
+	cfg_set ENABLE_MTG "$ENABLE_MTG_"
+	cfg_set ENABLE_WEBPROXY "$ENABLE_WEBPROXY_"
+	cfg_set ENABLE_VPN "$ENABLE_VPN_"
+}
+
+needed_domains() {
+	local n=0
+	{ is_true "${ENABLE_MTG:-}" || is_true "${ENABLE_WEBPROXY:-}"; } && n=$((n + 1))
+	is_true "${ENABLE_VPN:-}" && n=$((n + 1))
+	echo "$n"
+}
+
+cmd_install() {
+	local components="" domains="" dns="" token_file="" email="" port_pool="" yes=0
+	while (($#)); do
+		case "$1" in
+		--components) components="$2"; shift 2 ;;
+		--domains) domains="$2"; shift 2 ;;
+		--dns) dns="$2"; shift 2 ;;
+		--dns-token-file) token_file="$2"; shift 2 ;;
+		--email) email="$2"; shift 2 ;;
+		--port-pool) port_pool="$2"; shift 2 ;;
+		--swap-mb) export SWAP_SIZE_MB="$2"; shift 2 ;;
+		--yes | -y) yes=1; shift ;;
+		*) die "unknown option: $1" ;;
+		esac
+	done
+	require_root
+	[[ -f /etc/os-release ]] && grep -q '^ID=ubuntu' /etc/os-release ||
+		warn "tested on Ubuntu 24.04; other systems may need changes"
+	ensure_dirs
+	load_all
+
+	# Components
+	if [[ -z "$components" && -z "${ENABLE_MTG:-}${ENABLE_VPN:-}${ENABLE_WEBPROXY:-}" ]]; then
+		((yes)) && components=all ||
+			ask components "What to install: proxy (MTProto + WEB proxy), vpn, or all" all
+	fi
+	[[ -n "$components" ]] && set_components "$components"
+	load_all
+
+	# Domain pool
+	if [[ -z "$domains" && -z "${DOMAINS:-}" ]]; then
+		((yes)) && die "--domains is required"
+		log "Domains: each project (proxy, vpn) uses one; the others are spares for rotation."
+		log "5-10 domains are recommended. Separate them with spaces."
+		ask domains "Domains"
+	fi
+	if [[ -n "$domains" ]]; then
+		local d
+		for d in $domains; do valid_hostname "${d,,}" || die "invalid domain: $d"; done
+		cfg_set DOMAINS "$(tr '[:upper:]' '[:lower:]' <<<"$domains" | xargs)"
+	fi
+	local have_n
+	have_n="$(wc -w <<<"${DOMAINS:-}")"
+	((have_n >= $(needed_domains))) || die "need at least $(needed_domains) domain(s), got $have_n"
+
+	# DNS provider
+	if [[ -z "$dns" && -z "${DNS_PROVIDER:-}" ]]; then
+		if [[ "${DOMAINS}" == *.duckdns.org* ]]; then dns=duckdns; else dns=manual; fi
+		((yes)) || ask dns "DNS provider (manual, duckdns, cloudflare)" "$dns"
+	fi
+	[[ -n "$dns" ]] && cfg_set DNS_PROVIDER "$dns"
+	case "${DNS_PROVIDER}" in
+	duckdns | cloudflare)
+		local key=DUCKDNS_TOKEN tok=""
+		[[ "$DNS_PROVIDER" == cloudflare ]] && key=CLOUDFLARE_API_TOKEN
+		if [[ -n "$token_file" ]]; then
+			tok="$(tr -d '[:space:]' <"$token_file")"
+		elif [[ -z "${!key:-}" ]]; then
+			((yes)) && die "--dns-token-file is required for $DNS_PROVIDER"
+			ask_secret tok "$DNS_PROVIDER API token (input hidden)"
+		fi
+		[[ -n "$tok" ]] && secret_set "$key" "$tok"
+		;;
+	manual) ;;
+	*) die "unknown DNS provider: $DNS_PROVIDER" ;;
+	esac
+
+	[[ -n "$email" ]] && cfg_set ACME_EMAIL "$email"
+	[[ -n "$port_pool" ]] && cfg_set PORT_POOL "$port_pool"
+	[[ -n "${PORT_POOL:-}" ]] || cfg_set PORT_POOL "443 2053 2083 2087 2096 8443"
+	[[ -n "${ROTATE_MIN_INTERVAL:-}" ]] || cfg_set ROTATE_MIN_INTERVAL 600
+	[[ -n "${WEB_LABEL:-}" ]] || cfg_set WEB_LABEL www
+	load_all
+
+	# System
+	system_packages
+	system_swap
+	system_sysctl
+
+	local ip
+	ip="$(public_ipv4)" || die "cannot determine the public IPv4 of this server"
+	state_set PUBLIC_IP "$ip"
+
+	# Initial domains
+	if { is_true "$ENABLE_MTG" || is_true "$ENABLE_WEBPROXY"; } && [[ -z "${PROXY_DOMAIN:-}" ]]; then
+		state_set PROXY_DOMAIN "$(next_domain)"
+	fi
+	if is_true "$ENABLE_VPN" && [[ -z "${VPN_DOMAIN:-}" ]]; then
+		state_set VPN_DOMAIN "$(next_domain)"
+	fi
+
+	info "DNS: pointing $(active_hosts | xargs) to this server"
+	dns_point_all
+	dns_wait_all ||
+		warn "DNS is not updated yet; certificates will be issued when it is"
+
+	# Components
+	install_caddy
+	is_true "$ENABLE_MTG" && mtg_install
+	is_true "$ENABLE_WEBPROXY" && webproxy_install
+	is_true "$ENABLE_VPN" && xray_install
+	load_all
+
+	install -m 0644 "$PS_ROOT/systemd/proxy-stack-ipwatch.service" "$PS_ROOT/systemd/proxy-stack-ipwatch.timer" \
+		/etc/systemd/system/
+	ln -sf "$PS_ROOT/bin/proxyctl" "$PS_BIN_DIR/proxyctl"
+
+	apply_all
+	systemctl daemon-reload
+	systemctl enable -q --now proxy-stack-ipwatch.timer
+	journal install "components=mtg:$ENABLE_MTG,webproxy:$ENABLE_WEBPROXY,vpn:$ENABLE_VPN"
+
+	info "waiting for certificates"
+	local i
+	for ((i = 0; i < 12; i++)); do
+		check_all >/dev/null 2>&1 && break
+		sleep 10
+	done
+	check_all || warn "some checks failed; see 'proxyctl check' after DNS settles"
+	echo
+	links_text
+	echo
+	info "links are also in $PS_STATE_DIR/links.txt"
+}
+
+# --- other commands ------------------------------------------------------------------
+
+cmd_status() {
+	load_all
+	printf 'Public IP:     %s\n' "${PUBLIC_IP:-?}"
+	printf 'Proxy domain:  %s (mtg port %s, WEB host %s)\n' "${PROXY_DOMAIN:--}" "${MTG_PORT:--}" "$(web_host || true)"
+	printf 'VPN domain:    %s (port %s)\n' "${VPN_DOMAIN:--}" "${VPN_PORT:--}"
+	if [[ -n "${VPN_BIND_IP:-}" ]]; then
+		printf 'VPN IP:        %s (private %s)\n' "${VPN_PUBLIC_IP:-?}" "$VPN_BIND_IP"
+	fi
+	printf 'Domain pool:   %s\n' "${DOMAINS:-}"
+	printf 'Burned:        %s\n' "${BURNED_DOMAINS:--}"
+	printf 'Port pool:     %s\n' "${PORT_POOL:-}"
+	echo
+	local u
+	for u in haproxy caddy mtg mtproxy tproxy-server xray proxy-stack-ipwatch.timer proxy-stack-vpn-ip; do
+		systemctl list-unit-files "$u*" >/dev/null 2>&1 || continue
+		printf '%-28s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"
+	done
+	echo
+	free -m | sed -n '1,3p'
+	if [[ -f "$PS_LOG_DIR/events.log" ]]; then
+		echo
+		tail -n 10 "$PS_LOG_DIR/events.log"
+	fi
+}
+
+cmd_domains() {
+	require_root
+	load_all
+	case "${1:-list}" in
+	list)
+		local d tag
+		for d in ${DOMAINS:-}; do
+			tag=spare
+			[[ "$d" == "${PROXY_DOMAIN:-}" ]] && tag="in use: proxy"
+			[[ "$d" == "${VPN_DOMAIN:-}" ]] && tag="in use: vpn"
+			contains_word "${BURNED_DOMAINS:-}" "$d" && tag=burned
+			printf '%-40s %s\n' "$d" "$tag"
+		done
+		;;
+	add)
+		shift
+		local d
+		for d in "$@"; do valid_hostname "${d,,}" || die "invalid domain: $d"; done
+		cfg_set DOMAINS "$(xargs -n1 <<<"${DOMAINS:-} ${*,,}" | awk '!seen[$0]++' | xargs)"
+		info "pool: $DOMAINS"
+		;;
+	*) die "usage: proxyctl domains [list|add D...]" ;;
+	esac
+}
+
+cmd_uninstall() {
+	require_root
+	load_all
+	mtg_remove
+	webproxy_remove
+	xray_remove
+	bot_remove
+	systemctl disable -q --now caddy.service proxy-stack-ipwatch.timer proxy-stack-firewall.service \
+		proxy-stack-vpn-ip.service 2>/dev/null || true
+	rm -f /etc/systemd/system/{caddy,proxy-stack-ipwatch,proxy-stack-firewall,proxy-stack-vpn-ip}.{service,timer} \
+		/etc/systemd/system/haproxy.service.d/proxy-stack-vpn-ip.conf
+	rm -f "$PS_BIN_DIR/caddy" "$PS_BIN_DIR/proxyctl"
+	systemctl stop haproxy.service 2>/dev/null || true
+	systemctl daemon-reload
+	if [[ "${1:-}" == --purge ]]; then
+		rm -rf "$PS_ETC" "$PS_STATE_DIR" "$PS_LOG_DIR" "$PS_SITE_DIR" /etc/caddy /var/lib/caddy
+	fi
+	info "removed (haproxy package and swap are left in place)"
+}
+
+main() {
+	local cmd="${1:-help}"
+	(($#)) && shift
+	FORCE=0
+	local args=() a
+	for a in "$@"; do
+		if [[ "$a" == --force ]]; then FORCE=1; else args+=("$a"); fi
+	done
+	set -- "${args[@]+"${args[@]}"}"
+
+	case "$cmd" in
+	install) with_lock cmd_install "$@" ;;
+	apply)
+		require_root
+		load_all
+		with_lock apply_all
+		;;
+	links)
+		load_all
+		if [[ "${1:-}" == --json ]]; then links_json; else links_text; fi
+		;;
+	status) cmd_status ;;
+	check)
+		load_all
+		check_all
+		;;
+	rotate)
+		require_root
+		load_all
+		case "${1:-}" in
+		port) with_lock rotate_port "${2:-}" ;;
+		domain) with_lock rotate_domain "${2:-}" ;;
+		ip) rotate_ip ;;
+		*) die "usage: proxyctl rotate port|domain proxy|vpn  |  proxyctl rotate ip" ;;
+		esac
+		;;
+	ip-sync)
+		require_root
+		load_all
+		with_lock ip_sync "${1:-}"
+		;;
+	domains) cmd_domains "$@" ;;
+	bot)
+		require_root
+		load_all
+		case "${1:-}" in
+		install) bot_install ;;
+		remove) bot_remove ;;
+		broadcast) bot_broadcast ;;
+		check) bot_check ;;
+		*) die "usage: proxyctl bot install | remove | broadcast | check" ;;
+		esac
+		;;
+	bot-action)
+		require_root
+		load_all
+		with_lock bot_action "${1:-}"
+		;;
+	vpn-ip)
+		require_root
+		load_all
+		case "${1:-}" in
+		enable) with_lock vpnip_enable "${2:-}" ;;
+		disable) with_lock vpnip_disable ;;
+		*) die "usage: proxyctl vpn-ip enable PRIVATE_IP | disable" ;;
+		esac
+		;;
+	uninstall) cmd_uninstall "$@" ;;
+	help | -h | --help) usage ;;
+	*)
+		usage
+		exit 2
+		;;
+	esac
+}
+
+main "$@"

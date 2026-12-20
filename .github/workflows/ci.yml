@@ -1,0 +1,27 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q shellcheck haproxy jq unzip
+          sudo systemctl stop haproxy || true
+      - name: ShellCheck
+        run: shellcheck -x bin/proxyctl install.sh tools/oci-ip-swap tools/oci-vpn-ip tools/oci-watch tests/*.sh
+      - name: Bot tests (Python, no network)
+        run: python3 -m unittest discover -s tests -p "test_*.py" -v
+      - name: Pinned binaries (checksums verified)
+        run: tests/fetch-bins.sh "$RUNNER_TEMP/bin"
+      - name: Unit tests
+        run: TEST_BIN_DIR="$RUNNER_TEMP/bin" tests/unit.sh
+      - name: Traffic chain (HAProxy -> mtg / Xray Reality / Caddy)
+        run: sudo TEST_BIN_DIR="$RUNNER_TEMP/bin" tests/chain.sh
+      - name: Traffic chain, VPN on its own IP
+        run: sudo CHAIN_SPLIT=1 TEST_BIN_DIR="$RUNNER_TEMP/bin" tests/chain.sh

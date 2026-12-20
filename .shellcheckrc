@@ -1,0 +1,4 @@
+source-path=SCRIPTDIR
+external-sources=true
+# Word splitting of host lists and A && B || C one-liners are intentional.
+disable=SC2015,SC2046

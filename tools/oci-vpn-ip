@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Separate public IP for the VPN on the same Oracle instance.
+# Idempotent: creates (if missing) a secondary private IP labelled
+# "proxy-stack-vpn" on the instance's primary VNIC and a RESERVED public IP on it.
+# With --swap, replaces that public IP by a new one (VPN IP rotation).
+# Run from another machine with the OCI API key (same oci.env as tools/oci-ip-swap).
+# Reserved public IPs are free in Oracle Cloud (limit: 50 per region).
+#
+#   tools/oci-vpn-ip --config oci.env          # ensure; prints the private and public IP
+#   tools/oci-vpn-ip --config oci.env --swap   # new public IP for the VPN
+#
+# Then on the server (first time):  sudo proxyctl vpn-ip enable <private-ip>
+# After --swap the server notices the new IP within a minute (ipwatch) and updates DNS.
+set -euo pipefail
+root="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# shellcheck source=../lib/common.sh
+source "$root/lib/common.sh"
+# shellcheck source=../lib/oci.sh
+source "$root/lib/oci.sh"
+
+config="" swap=""
+while (($#)); do
+	case "$1" in
+	--config) config="$2"; shift 2 ;;
+	--swap) swap=swap; shift ;;
+	-h | --help) sed -n '2,15p' "$0"; exit 0 ;;
+	*) die "unknown option: $1" ;;
+	esac
+done
+[[ -n "$config" ]] && kv_load "$config"
+for t in curl openssl jq; do have "$t" || die "$t is required"; done
+: "${OCI_REGION:?set OCI_REGION}" "${OCI_INSTANCE_OCID:?set OCI_INSTANCE_OCID}" "${OCI_COMPARTMENT_OCID:?set OCI_COMPARTMENT_OCID}"
+out="$(oci_vpn_ip "$swap")"
+read -r priv pub <<<"$out"
+info "VPN private IP: $priv   VPN public IP: $pub"
+printf 'private=%s public=%s\n' "$priv" "$pub"

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Watch a proxy server from ANOTHER machine and bring it back through the Oracle API.
+#
+#   tools/oci-watch --config watch.env            # one check (run it from a timer)
+#   tools/oci-watch --config watch.env --check    # only report health, change nothing
+#
+# watch.env (chmod 600, never commit it) holds the oci.env values of the WATCHED
+# instance (OCI_TENANCY_OCID, OCI_USER_OCID, OCI_FINGERPRINT, OCI_KEY_FILE,
+# OCI_REGION, OCI_INSTANCE_OCID, OCI_COMPARTMENT_OCID) and the WATCH_* values
+# described in lib/watch.sh. Steps: START if stopped, then SOFTRESET, RESET,
+# optionally a new public IP (WATCH_SWAP_IP=1), with WATCH_COOLDOWN between them.
+#
+# Needs: bash, curl, openssl, jq, timeout. Exit code: 0 healthy, 1 not healthy.
+set -euo pipefail
+root="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# shellcheck source=../lib/common.sh
+source "$root/lib/common.sh"
+# shellcheck source=../lib/oci.sh
+source "$root/lib/oci.sh"
+# shellcheck source=../lib/watch.sh
+source "$root/lib/watch.sh"
+
+config="" check=0
+while (($#)); do
+	case "$1" in
+	--config) config="$2"; shift 2 ;;
+	--check) check=1; shift ;;
+	-h | --help) sed -n '2,13p' "$0"; exit 0 ;;
+	*) die "unknown option: $1" ;;
+	esac
+done
+[[ -n "$config" ]] || die "--config is required"
+[[ -f "$config" ]] || die "no such file: $config"
+[[ "$(stat -c %a "$config")" =~ ^[0-7]00$ ]] || warn "$config is readable by others: chmod 600 $config"
+kv_load "$config"
+for t in curl openssl jq timeout; do have "$t" || die "$t is required"; done
+: "${WATCH_HOST:?set WATCH_HOST}"
+if ((check)); then
+	if watch_healthy; then echo healthy; else echo "down: $WATCH_REASON"; exit 1; fi
+	exit 0
+fi
+: "${OCI_REGION:?set OCI_REGION}" "${OCI_INSTANCE_OCID:?set OCI_INSTANCE_OCID}" "${OCI_COMPARTMENT_OCID:?set OCI_COMPARTMENT_OCID}"
+mkdir -p "$(dirname "$WATCH_STATE")"
+exec 9>"${WATCH_STATE}.lock"
+flock -n 9 || { info "another check is running"; exit 0; }
+watch_once

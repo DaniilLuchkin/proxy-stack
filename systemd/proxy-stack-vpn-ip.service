@@ -1,0 +1,16 @@
+[Unit]
+Description=proxy-stack: secondary private IP for the VPN
+After=network-online.target
+Wants=network-online.target
+Before=haproxy.service xray.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/proxy-stack/vpn-ip.env
+# "File exists" when the address is already there is fine.
+ExecStart=-/usr/sbin/ip addr add ${ADDR} dev ${IFACE}
+ExecStop=-/usr/sbin/ip addr del ${ADDR} dev ${IFACE}
+
+[Install]
+WantedBy=multi-user.target

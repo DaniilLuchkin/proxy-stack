@@ -1,0 +1,29 @@
+[Unit]
+Description=Xray — VLESS+Reality VPN, proxy-stack
+After=network-online.target proxy-stack-firewall.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xray
+Group=xray
+Environment=XRAY_LOCATION_ASSET=/usr/local/share/xray
+ExecStart=/usr/local/bin/xray run -c /etc/xray/config.json
+Restart=always
+RestartSec=3s
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target

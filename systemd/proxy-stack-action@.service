@@ -1,0 +1,9 @@
+[Unit]
+Description=proxy-stack: %i (started by the bot)
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Only the actions known to 'proxyctl bot-action' run; any other name fails.
+ExecStart=/usr/local/bin/proxyctl bot-action %i
+TimeoutStartSec=25min
