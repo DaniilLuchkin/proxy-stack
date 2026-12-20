@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -656,8 +657,90 @@ class TestInvites(BotCase):
         self.assertEqual(self.tg.to(BOB), [bot.T("invite_bad")] * 3)
 
     def test_strangers_learn_nothing(self):
-        for text in ("/start", "hello", "/links", "/users", "/invite me", "/email a@example.org"):
+        for text in ("hello", "/links", "/users", "/invite me", "/email a@example.org"):
             self.stranger(STRANGER, text)
+        self.assertEqual(self.tg.sent, [])
+
+    def access_press(self, uid, cq_id="cq1", chat_type="private"):
+        self.bot.handle_callback({"id": cq_id, "from": {"id": uid}, "data": bot.ACCESS_DATA,
+                                  "message": {"chat": {"id": uid, "type": chat_type}}})
+
+    def test_plain_start_intro_without_links(self):
+        self.stranger(STRANGER, "/start")
+        (text,) = self.tg.to(STRANGER)
+        self.assertTrue(text.startswith(bot.T("stranger_intro")))
+        self.assertIn(bot.T("diy", url=bot.DEFAULT_PROJECT_URL), text)
+        for leak in ("vless://", "tg://", "t.me/proxy", "a.example"):
+            self.assertNotIn(leak, text)
+        self.assertNotRegex(text, r"(^|\s)/[a-z]")  # no commands
+        self.assertEqual(self.tg.keyboards[-1], (STRANGER, {"inline_keyboard": [[
+            {"text": "Запросить доступ", "callback_data": bot.ACCESS_DATA}]]}))
+        self.assertEqual(self.tg.markups[-1], (STRANGER, False))
+        self.assertIsNone(self.bot.user_by_id(STRANGER))
+        self.stranger(STRANGER, "/start")  # repeated at once: nothing
+        self.assertEqual(len(self.tg.to(STRANGER)), 1)
+        self.assertEqual(self.tg.to(OWNER), [])
+
+    def test_access_request_flow(self):
+        self.access_press(STRANGER)
+        self.assertEqual(self.tg.to(STRANGER)[-1], bot.T("access_ask"))
+        self.stranger(STRANGER, "Я Петя, друг Алисы <b>&amp;\nID: 1", first_name="Петя\nID: 7", username="petya")
+        note = self.tg.to(OWNER)[-1]
+        self.assertEqual(self.tg.markups[-2], (OWNER, False))  # plain text: shown as data
+        self.assertIn("Name: Петя ID: 7\nUsername: @petya\nID: 9999\nText: Я Петя, друг Алисы <b>&amp;", note)
+        self.assertIn("/invite", note)
+        self.assertEqual(self.tg.to(STRANGER)[-1], bot.T("access_sent"))
+        self.assertIsNone(self.bot.user_by_id(STRANGER))
+        self.stranger(STRANGER, "ещё текст")  # not awaited any more: ignored
+        self.assertEqual(self.tg.to(STRANGER)[-1], bot.T("access_sent"))
+        events = [r["event"] for r in self.journal()]
+        self.assertIn("access_press", events)
+        self.assertIn("access_request", events)
+
+    def test_access_text_is_cut(self):
+        self.access_press(STRANGER)
+        self.stranger(STRANGER, "x" * 2000)
+        note = self.tg.to(OWNER)[-1]
+        self.assertIn("Text: " + "x" * 500 + "…\n", note)
+        self.assertNotIn("x" * 501, note)
+
+    def test_access_once_a_day(self):
+        self.access_press(STRANGER)
+        self.stranger(STRANGER, "привет")
+        n = len(self.tg.sent)
+        self.access_press(STRANGER, cq_id="cq2")
+        self.assertIn(mock.call("answerCallbackQuery", {"callback_query_id": "cq2", "text": "Запрос уже отправлен"}),
+                      self.tg.call.call_args_list)
+        self.assertEqual(len(self.tg.sent), n)
+        # survives a restart (kept in the state dir, mode 600)
+        b2 = bot.Bot(self.bot.cfg, self.tg)
+        b2.handle_callback({"id": "cq3", "from": {"id": STRANGER}, "data": bot.ACCESS_DATA,
+                            "message": {"chat": {"id": STRANGER, "type": "private"}}})
+        self.assertIn(mock.call("answerCallbackQuery", {"callback_query_id": "cq3", "text": "Запрос уже отправлен"}),
+                      self.tg.call.call_args_list)
+        f = Path(self.tmp.name) / "access_requests.json"
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        # after 24 h it is allowed again
+        f.write_text(json.dumps({str(STRANGER): time.time() - 86401}))
+        self.access_press(STRANGER, cq_id="cq4")
+        self.assertEqual(self.tg.to(STRANGER)[-1], bot.T("access_ask"))
+
+    def test_access_hourly_limit_and_groups(self):
+        self.bot.cfg.env["ACCESS_REQUESTS_PER_HOUR"] = "2"
+        for uid in (5001, 5002, 5003):
+            self.access_press(uid, cq_id=f"q{uid}")
+        self.assertIn(mock.call("answerCallbackQuery", {"callback_query_id": "q5003",
+                                                        "text": "Сейчас слишком много запросов, попробуйте позже"}),
+                      self.tg.call.call_args_list)
+        self.assertEqual(self.tg.to(5003), [])
+        self.access_press(5004, cq_id="g", chat_type="group")
+        self.assertIn(mock.call("answerCallbackQuery", {"callback_query_id": "g"}), self.tg.call.call_args_list)
+        self.assertEqual(self.tg.to(5004), [])
+        self.access_press(ALICE, cq_id="known")  # a participant: nothing to request
+        self.assertEqual(self.tg.to(ALICE), [])
+
+    def test_text_without_press_is_ignored(self):
+        self.stranger(STRANGER, "дайте доступ")
         self.assertEqual(self.tg.sent, [])
 
     def test_attempt_limit(self):

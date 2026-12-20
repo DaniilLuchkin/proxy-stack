@@ -184,7 +184,7 @@ Without this module everything works as before. With it:
 
 - people join by a personal one-time invitation from the owner (`/invite <name>` in the bot) or are listed in the optional allowlist file; they get links (`/links`, or `/proxy`, `/web`, `/vpn` separately) and report problems (`/broken <text>`, any message, or the buttons “Proxy / WEB proxy / VPN does not work”, “Nothing works” under the links: a press is a complaint about that service, then the bot asks for a short description, which goes to the same sorting; a second press within 10 minutes only gets “Complaint already received”; presses and text share `COMPLAINTS_PER_HOUR` per person, and rotations from complaints are limited to `COMPLAINTS_PER_HOUR` per hour for everyone together);
 - a complaint is sorted by an LLM (by default DeepSeek V4.1 Flash via OpenRouter) into exactly one of: `rotate_port_proxy`, `rotate_port_vpn`, `rotate_domain_proxy`, `rotate_domain_vpn`, `none`, `need_ip`, `escalate`. Rotations run at once (the rate limit `ROTATE_MIN_INTERVAL` still applies); `need_ip` and `escalate` go to the owner, nothing is run. The text is never executed; any other answer becomes `escalate`;
-- anyone else gets no answer at all (only an invitation link is looked at, with a limit on attempts); complaints are limited per user per hour; everything is journalled (`/var/lib/proxy-stack-bot/journal.jsonl`);
+- anyone else gets no links, addresses or commands. A plain `/start` gets one message: what this bot is (a private proxy/VPN, by the owner's invitation), the “build the same server” text with `PROJECT_URL`, and a “Request access” button. After the button the person writes who they are in one message; the owner gets it as plain text (name, @username, id, text cut to 500 characters) and decides, e.g. with `/invite`. One request per account per 24 h (a second press: “Request already sent”), at most `ACCESS_REQUESTS_PER_HOUR` (default 5) in total per hour, private chats only. Everything else from strangers gets no answer; invitation links are checked as before, with a limit on attempts; complaints are limited per user per hour; everything is journalled (`/var/lib/proxy-stack-bot/journal.jsonl`);
 - the owner (separate ID) is a participant too (links, `/email`, broadcasts; a complaint only via `/broken`, free text is not one), is told about every complaint, rotation, join and refused invitation, and has `/admin` (owner commands), `/status`, `/rotate port|domain proxy|vpn`, `/broadcast`, `/invite`, `/invites`, `/uninvite`, `/users`, `/revoke`. `/help` shows participants their commands and the owner both lists; the command menu is set per chat (`setMyCommands` with a chat scope), so strangers see none;
 - after every rotation (and IP change) a hook in `/etc/proxy-stack/hooks.d/` sends the new links to every user (invited and from the file) by Telegram and by e-mail (plain SMTP, any mailbox).
 
@@ -223,6 +223,8 @@ NOTIFY_USERS_ON_IP_CHANGE=yes
 # invitations: validity in hours; attempts per hour by one unknown person (x6 in total)
 INVITE_TTL_HOURS=72
 INVITE_ATTEMPTS_PER_HOUR=5
+# access requests from strangers ("Request access" after /start): in total per hour
+ACCESS_REQUESTS_PER_HOUR=5
 ```
 
 `/etc/proxy-stack/allowlist` — **optional** (`bot install` creates it empty): one person per line: Telegram user id (or `-`), e-mail (or `-`), name. Useful for people who will not use the bot (e-mail only, `-` as id).

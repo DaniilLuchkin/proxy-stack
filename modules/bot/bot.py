@@ -139,6 +139,21 @@ TEXTS = {
                  "en": "Complaint received: {what}. Describe briefly in one message what happens "
                        "(e.g. “does not connect on mobile data”)."},
     "press_dup": {"ru": "Жалоба уже принята", "en": "Complaint already received"},
+    "stranger_intro": {
+        "ru": "Это личный бот для подключения к прокси Telegram и VPN одного владельца. Доступ — только по его "
+              "приглашению: владелец присылает личную ссылку, после неё бот выдаёт ссылки на подключение и присылает "
+              "новые, если адрес сменится.\n\nЕсли вы знаете владельца, нажмите «Запросить доступ».",
+        "en": "This is a private bot for one owner's Telegram proxy and VPN. Access is by the owner's invitation only: "
+              "the owner sends a personal link, after which the bot gives the connection links and sends new ones "
+              "if an address changes.\n\nIf you know the owner, press “Request access”.",
+    },
+    "btn_access": {"ru": "Запросить доступ", "en": "Request access"},
+    "access_ask": {"ru": "Напишите одним сообщением, кто вы и зачем вам доступ (до 500 символов).",
+                   "en": "In one message, write who you are and why you want access (up to 500 characters)."},
+    "access_sent": {"ru": "Запрос отправлен владельцу. Если он решит дать доступ, пришлёт вам приглашение.",
+                    "en": "Your request has been sent to the owner. If they decide to give you access, they will send you an invitation."},
+    "access_dup": {"ru": "Запрос уже отправлен", "en": "Request already sent"},
+    "access_busy": {"ru": "Сейчас слишком много запросов, попробуйте позже", "en": "Too many requests now, try later"},
     "how_to": {"ru": "Как подключить: /proxy, /web, /vpn или /start.", "en": "How to connect: /proxy, /web, /vpn or /start."},
     "owner_help": {
         "ru": "Команды владельца:\n/status — состояние сервера\n/rotate port proxy|vpn, /rotate domain proxy|vpn — ротация\n"
@@ -735,6 +750,9 @@ USER_MENU = ("links", "proxy", "web", "vpn", "broken", "email", "diy", "help")
 DEFAULT_PROJECT_URL = "https://github.com/DaniilLuchkin/proxy-stack"
 # Complaint buttons under the links: callback_data -> text key; the classifier gets the label as context.
 BUTTONS = {"broken:proxy": "btn_proxy", "broken:web": "btn_web", "broken:vpn": "btn_vpn", "broken:all": "btn_all"}
+ACCESS_DATA = "access:request"
+ACCESS_TEXT_MAX = 500
+ACCESS_TTL = 1800  # s: how long a press waits for the request text
 PRESS_COOLDOWN = 600  # s: a second press by the same person within this time is "already received"
 PENDING_TTL = 1800  # s: how long a press waits for the description
 OWNER_MENU = ("admin", "status", "rotate", "broadcast", "invite", "invites", "uninvite", "users", "revoke")
@@ -753,6 +771,8 @@ class Bot:
         self.pressed: dict[int, tuple[str, float]] = {}  # uid -> (button, time) awaiting a description
         self.last_press: dict[int, float] = {}
         self.rotations: list[float] = []  # rotations started by complaints, all people together
+        self.access_wait: dict[int, float] = {}  # strangers who pressed "Request access" -> time
+        self.intro_sent: dict[int, float] = {}
         self.stop = threading.Event()
 
     # --- helpers
@@ -912,10 +932,17 @@ class Bot:
         self.handle_user(user, uid, text)
 
     def handle_stranger(self, msg: dict, uid: int, text: str) -> None:
-        """Only '/start <code>' (an invitation link) is looked at; anything else gets no answer."""
+        """'/start <code>' (an invitation link), a plain '/start' (what this bot is + "Request access"),
+        and the text of a request after that button. Anything else gets no answer."""
         cmd, _, code = text.partition(" ")
         code = code.strip()
-        if cmd.split("@", 1)[0].lower() != "/start" or not code or self.cfg.db is None:
+        cmd = cmd.split("@", 1)[0].lower()
+        if uid in self.access_wait:
+            if time.time() - self.access_wait.pop(uid) < ACCESS_TTL and not cmd.startswith("/"):
+                return self.access_request(msg, uid, text)
+        if cmd == "/start" and not code:
+            return self.stranger_intro(uid)
+        if cmd != "/start" or not code or self.cfg.db is None:
             journal("ignored", telegram_id=uid)
             return
         if not self.attempt_allowed(uid):
@@ -936,6 +963,67 @@ class Bot:
         self.tg.send(uid, T("invite_bad"))
         about = f" (invitation for <b>{html_escape(inv['name'])}</b>)" if inv else ""
         self.owner(f"Invitation refused: {status}{about}; from id <code>{uid}</code> ({who})")
+
+    def stranger_intro(self, uid: int) -> None:
+        """No links, addresses or commands: what the bot is, how to build one, and one button."""
+        now = time.time()
+        if now - self.intro_sent.get(uid, 0) < 60 or not self.attempt_allowed(uid):
+            journal("ignored", telegram_id=uid, reason="intro limit")
+            return
+        self.intro_sent[uid] = now
+        journal("intro", telegram_id=uid)
+        self.tg.send(uid, T("stranger_intro") + "\n\n" + self.diy_text(), html=False,
+                     markup={"inline_keyboard": [[{"text": T("btn_access"), "callback_data": ACCESS_DATA}]]})
+
+    def access_log(self) -> dict[str, float]:
+        """Requests per account (24 h) and in total (1 h); kept in the state dir, so a restart changes nothing."""
+        path = STATE_DIR / "access_requests.json"
+        try:
+            data = json.loads(path.read_text())
+            data = {k: float(v) for k, v in data.items()} if isinstance(data, dict) else {}
+        except (OSError, ValueError, TypeError):
+            data = {}
+        now = time.time()
+        return {k: v for k, v in data.items() if now - v < 86400}
+
+    def access_save(self, data: dict[str, float]) -> None:
+        path = STATE_DIR / "access_requests.json"
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+        except OSError as e:
+            log(f"cannot save access requests: {e}")
+
+    def access_press(self, cq_id: str, uid: int) -> None:
+        data = self.access_log()
+        now = time.time()
+        if str(uid) in data:
+            return self.answer_callback(cq_id, T("access_dup"))
+        per_hour = int(self.cfg.get("ACCESS_REQUESTS_PER_HOUR", "5") or 5)
+        if sum(1 for t in data.values() if now - t < 3600) >= per_hour:
+            journal("ignored", telegram_id=uid, reason="access requests limit")
+            return self.answer_callback(cq_id, T("access_busy"))
+        data[str(uid)] = now
+        self.access_save(data)
+        self.access_wait[uid] = now
+        journal("access_press", telegram_id=uid)
+        self.answer_callback(cq_id)
+        self.tg.send(uid, T("access_ask"), html=False)
+
+    def access_request(self, msg: dict, uid: int, text: str) -> None:
+        sender = msg.get("from", {})
+        name = " ".join(x for x in (sender.get("first_name"), sender.get("last_name")) if x) or "-"
+        name = " ".join(name.split())  # one line: a name cannot fake other fields
+        username = f"@{sender['username']}" if sender.get("username") else "-"
+        body = text[:ACCESS_TEXT_MAX] + ("…" if len(text) > ACCESS_TEXT_MAX else "")
+        journal("access_request", telegram_id=uid, text=body)
+        if self.cfg.owner_id:  # plain text: whatever they wrote is shown as data, nothing is parsed
+            self.tg.send(self.cfg.owner_id, f"Access request\nName: {name[:100]}\nUsername: {username[:40]}\n"
+                                            f"ID: {uid}\nText: {body}\n\nTo let them in: /invite <name>", html=False)
+        self.tg.send(uid, T("access_sent"), html=False)
 
     def handle_email(self, user: User, uid: int, arg: str) -> None:
         db = self.cfg.db
@@ -1017,6 +1105,8 @@ class Bot:
         user = None
         if isinstance(uid, int) and chat.get("type") == "private":
             user = self.owner_user() if uid == self.cfg.owner_id else self.user_by_id(uid)
+        if user is None and data == ACCESS_DATA and isinstance(uid, int) and chat.get("type") == "private":
+            return self.access_press(cq_id, uid)
         if user is None or data not in BUTTONS:
             journal("ignored", telegram_id=uid, reason="callback")
             return self.answer_callback(cq_id)
